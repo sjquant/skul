@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-
+import { listCachedBundles } from "./bundle-discovery";
 import {
   clearAndRefetchCachedRemoteSource,
   fetchRemoteSource,
@@ -61,6 +61,121 @@ afterEach(async () => {
 });
 
 describe("updateCachedRemoteSource integration", () => {
+  it("rebuilds a cache with a missing tree at the requested commit and preserves the old cache", async () => {
+    // Given
+    const libraryDir = createLibraryDir();
+    const source = "github.com/user/react-bundle";
+    const targetDir = seedCachedRemoteSource(libraryDir, source);
+    const commit = runGit(targetDir, ["rev-parse", "HEAD"]);
+    const tree = runGit(targetDir, ["rev-parse", "HEAD^{tree}"]);
+    const remotePath = runGit(targetDir, ["remote", "get-url", "origin"]);
+    fs.mkdirSync(path.join(remotePath, "skills", "example"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(remotePath, "skills", "example", "SKILL.md"),
+      "---\nname: example\ndescription: Example\n---\nExample\n",
+    );
+    runGit(remotePath, ["add", "."]);
+    runGit(remotePath, ["commit", "-m", "add skill"]);
+    runGit(targetDir, ["remote", "set-url", "origin", `file://${remotePath}`]);
+    fs.mkdirSync(path.join(targetDir, "skills", "local"), { recursive: true });
+    fs.writeFileSync(
+      path.join(targetDir, "skills", "local", "SKILL.md"),
+      "---\nname: local\ndescription: Local\n---\nLocal\n",
+    );
+    fs.unlinkSync(
+      path.join(targetDir, ".git", "objects", tree.slice(0, 2), tree.slice(2)),
+    );
+
+    // When
+    const result = await updateCachedRemoteSource({
+      source,
+      libraryDir: `${libraryDir}${path.sep}`,
+      ref: commit,
+    });
+
+    // Then
+    expect(result.currentCommit).toBe(commit);
+    expect(runGit(targetDir, ["ls-tree", "-r", "HEAD"])).toContain("README.md");
+    expect(fs.readFileSync(path.join(targetDir, "README.md"), "utf8")).toBe(
+      "# remote\n",
+    );
+    const [backup] = fs.readdirSync(`${libraryDir}.backups`);
+    expect(
+      fs.existsSync(path.join(`${libraryDir}.backups`, backup, ".git")),
+    ).toBe(true);
+    expect(listCachedBundles({ libraryDir })).toEqual([]);
+  });
+
+  it("restores the previous commit offline after recovering a newer revision", async () => {
+    // Given
+    const libraryDir = createLibraryDir();
+    const source = "github.com/user/react-bundle";
+    const targetDir = seedCachedRemoteSource(libraryDir, source);
+    const previousCommit = runGit(targetDir, ["rev-parse", "HEAD"]);
+    const remotePath = runGit(targetDir, ["remote", "get-url", "origin"]);
+    fs.writeFileSync(path.join(remotePath, "README.md"), "# updated\n");
+    runGit(remotePath, ["add", "."]);
+    runGit(remotePath, ["commit", "-m", "update"]);
+    const commit = runGit(remotePath, ["rev-parse", "HEAD"]);
+    runGit(targetDir, ["remote", "set-url", "origin", `file://${remotePath}`]);
+    runGit(targetDir, ["fetch", "--depth=1", "origin", commit]);
+    const tree = runGit(targetDir, ["rev-parse", `${commit}^{tree}`]);
+    fs.unlinkSync(
+      path.join(targetDir, ".git", "objects", tree.slice(0, 2), tree.slice(2)),
+    );
+
+    // When
+    const result = await updateCachedRemoteSource({
+      source,
+      libraryDir,
+      ref: commit,
+    });
+    fs.rmSync(remotePath, { recursive: true, force: true });
+    await restoreCachedRemoteSourceRevision({
+      source,
+      libraryDir,
+      commit: previousCommit,
+      refName: "main",
+    });
+
+    // Then
+    expect(result.currentCommit).toBe(commit);
+    expect(result.previousCommit).toBe(previousCommit);
+    expect(runGit(targetDir, ["symbolic-ref", "--short", "HEAD"])).toBe("main");
+    expect(fs.readFileSync(path.join(targetDir, "README.md"), "utf8")).toBe(
+      "# remote\n",
+    );
+  });
+
+  it("preserves a damaged cache when its remote cannot be cloned during recovery", async () => {
+    // Given
+    const libraryDir = createLibraryDir();
+    const source = "github.com/user/react-bundle";
+    const targetDir = seedCachedRemoteSource(libraryDir, source);
+    const commit = runGit(targetDir, ["rev-parse", "HEAD"]);
+    const tree = runGit(targetDir, ["rev-parse", "HEAD^{tree}"]);
+    fs.unlinkSync(
+      path.join(targetDir, ".git", "objects", tree.slice(0, 2), tree.slice(2)),
+    );
+    runGit(targetDir, [
+      "remote",
+      "set-url",
+      "origin",
+      path.join(libraryDir, "missing-remote"),
+    ]);
+
+    // When / Then
+    await expect(
+      updateCachedRemoteSource({ source, libraryDir, ref: commit }),
+    ).rejects.toThrow("Failed to recover");
+    expect(runGit(targetDir, ["rev-parse", "HEAD"])).toBe(commit);
+    expect(fs.readFileSync(path.join(targetDir, "README.md"), "utf8")).toBe(
+      "# remote\n",
+    );
+  });
+
   it("keeps the source fetch progress active while a clone is running", async () => {
     // Given
     const libraryDir = createLibraryDir();
@@ -696,7 +811,7 @@ function restoreEnv(
 
 function createLibraryDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "skul-fetch-integration-"));
-  tempDirs.push(dir);
+  tempDirs.push(dir, `${dir}.backups`);
   return dir;
 }
 

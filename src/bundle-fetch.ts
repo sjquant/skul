@@ -311,7 +311,33 @@ export async function updateCachedRemoteSource(
   return withSourceFetchProgress(
     options,
     `Refreshing ${options.source}`,
-    () => updateCachedRemoteSourceImpl(options),
+    async () => {
+      const initialRevision = readCachedSourceRevision(options);
+      try {
+        return await updateCachedRemoteSourceImpl(options);
+      } catch (error) {
+        if (
+          !initialRevision.remoteUrl ||
+          !fs.existsSync(path.join(initialRevision.targetDir, ".git")) ||
+          !/unable to read tree|unable to parse commit|could not read [0-9a-f]{40}|bad object|object file .* (?:empty|corrupt)|insufficient permission for adding an object|failed to write object|loose object .* corrupt/i.test(
+            getErrorText(error),
+          )
+        ) {
+          throw error;
+        }
+        await recoverGitSource(
+          options,
+          initialRevision,
+          initialRevision.remoteUrl,
+        );
+        const refreshed = await updateCachedRemoteSourceImpl(options);
+        return {
+          ...refreshed,
+          previousCommit: initialRevision.currentCommit,
+          updated: true,
+        };
+      }
+    },
     `Refreshed ${options.source}`,
     `Failed to refresh ${options.source}`,
   );
@@ -398,6 +424,67 @@ async function updateCachedRemoteSourceImpl(
       status.currentCommit !== status.remoteCommit ||
       requiresCheckoutRealignment,
   };
+}
+
+async function recoverGitSource(
+  options: FetchRemoteSourceOptions,
+  previous: CachedSourceRevision,
+  remoteUrl: string,
+): Promise<void> {
+  const targetDir = getTargetDir(options);
+  const backupRoot = `${path.resolve(options.libraryDir)}.backups`;
+  fs.mkdirSync(backupRoot, { recursive: true });
+  const stagingDir = fs.mkdtempSync(path.join(backupRoot, "source-"));
+  const backupDir = `${stagingDir}.backup`;
+
+  try {
+    await runGitWithProgress(
+      ["clone", "--depth=1", remoteUrl, stagingDir],
+      options.progress,
+    );
+    if (previous.currentCommit) {
+      await runGitWithProgress(
+        [
+          "-C",
+          stagingDir,
+          "fetch",
+          "--depth=1",
+          "origin",
+          previous.currentCommit,
+        ],
+        options.progress,
+      );
+    }
+    if (options.ref) {
+      await checkoutGitRemoteRef(
+        stagingDir,
+        remoteUrl,
+        options.ref,
+        options.progress,
+      );
+    }
+    stripRepositoryRootInstructions(
+      stagingDir,
+      options.includeRootInstructions,
+    );
+    fs.renameSync(targetDir, backupDir);
+    try {
+      fs.renameSync(stagingDir, targetDir);
+    } catch (error) {
+      fs.renameSync(backupDir, targetDir);
+      throw error;
+    }
+    options.progress?.message(
+      `Recovered ${options.source}; previous cache saved at ${backupDir}`,
+    );
+  } catch (error) {
+    throw normalizeGitError(error, `Failed to recover ${options.source}`, {
+      source: options.source,
+      protocol: options.protocol,
+    });
+  } finally {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  }
 }
 
 function rewriteInspectFailureForUpdate(error: unknown, source: string): Error {
