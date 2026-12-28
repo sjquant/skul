@@ -204,9 +204,9 @@ export function previewMaterializeBundleWriteTargets(
     }
   }
 
-  return Array.from(writeTargets).sort((left, right) =>
-    left.localeCompare(right),
-  );
+  const targets = Array.from(writeTargets);
+  assertNoCaseFoldedWritePathCollisions(targets);
+  return targets.sort((left, right) => left.localeCompare(right));
 }
 
 /** One file a plan will land on disk, with its content already resolved. */
@@ -481,7 +481,30 @@ async function planBundleMaterialization(
     plans.set(toolName as ToolName, toolPlan);
   }
 
+  assertNoCaseFoldedWritePathCollisions(
+    Array.from(plans.values()).flatMap((toolPlan) =>
+      toolPlan.writes.map((write) => write.repoRelPath),
+    ),
+  );
+
   return { tools: plans, symlinks };
+}
+
+function assertNoCaseFoldedWritePathCollisions(paths: Iterable<string>): void {
+  const seen = new Map<string, string>();
+
+  for (const repoRelPath of paths) {
+    const foldedPath = repoRelPath.toLowerCase();
+    const existing = seen.get(foldedPath);
+
+    if (existing !== undefined && existing !== repoRelPath) {
+      throw new Error(
+        `Case-insensitive path conflict detected: ${existing} and ${repoRelPath}`,
+      );
+    }
+
+    seen.set(foldedPath, repoRelPath);
+  }
 }
 
 /** Performs a resolved plan: the only pass that touches the worktree. */
@@ -1742,18 +1765,6 @@ function resolveTranslatedTargetRoot(options: {
     options.targetName === "skills"
       ? ["skills", "commands"]
       : [options.targetName];
-  const roots = candidateTargetNames
-    .map((targetName) =>
-      resolveOptionalDirectoryTargetRoot({ ...options, targetName }),
-    )
-    .filter((root): root is string => root !== null);
-
-  if (roots.length === 0) {
-    throw new Error(
-      `Tool ${options.toolName} does not support ${options.targetName}`,
-    );
-  }
-
   const translatedPaths = Object.keys(options.translated);
   const remappedPaths = translatedPaths.map((origRelPath) =>
     remapTranslatedRepoRelPath(
@@ -1762,17 +1773,41 @@ function resolveTranslatedTargetRoot(options: {
       origRelPath,
     ),
   );
-  const matchingRoot = roots.find((root) =>
-    remappedPaths.every((filePath) => filePath.startsWith(`${root}/`)),
-  );
+  let declaredRoot: string | null = null;
 
-  if (!matchingRoot) {
+  for (const targetName of candidateTargetNames) {
+    const targetPath = options.pathLayout.resolveToolTargetPath(
+      options.toolName,
+      targetName,
+      options.repoRoot,
+    );
+
+    if (targetPath === null) {
+      continue;
+    }
+
+    const root = repoRelPathOf(options.repoRoot, targetPath);
+
+    if (targetName === options.targetName) {
+      assertRepoRelativeWritePath(root);
+      declaredRoot = root;
+    }
+
+    if (remappedPaths.every((filePath) => filePath.startsWith(`${root}/`))) {
+      assertRepoRelativeWritePath(root);
+      return root;
+    }
+  }
+
+  if (declaredRoot !== null) {
     throw new Error(
       `Cannot resolve a ${options.toolName} target directory for translated paths: ${translatedPaths.join(", ")}`,
     );
   }
 
-  return matchingRoot;
+  throw new Error(
+    `Tool ${options.toolName} does not support ${options.targetName}`,
+  );
 }
 
 function listCanonicalTargetItems(options: {

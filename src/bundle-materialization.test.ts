@@ -843,6 +843,79 @@ describe("materializeBundle", () => {
     ).rejects.toThrow(/Refusing to write outside the repository/);
   });
 
+  it("rejects skill outputs whose sanitized paths differ only by letter case", async () => {
+    // Given two skills whose names sanitize to paths differing only by case
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(bundleDir, "skills", "one", "SKILL.md"),
+      "---\nname: a:b\ndescription: First\n---\n",
+    );
+    writeFile(
+      path.join(bundleDir, "skills", "two", "SKILL.md"),
+      "---\nname: a-B\ndescription: Second\n---\n",
+    );
+    const manifest: BundleManifest = {
+      tools: { codex: { skills: { path: "skills" } } },
+    };
+
+    // When / Then preview and materialization both reject before writing
+    expect(() =>
+      previewMaterializeBundleWriteTargets({
+        repoRoot,
+        bundleDir,
+        manifest,
+      }),
+    ).toThrow(/Case-insensitive path conflict detected/);
+    await expect(
+      materializeBundle({ repoRoot, bundleDir, manifest }),
+    ).rejects.toThrow(/Case-insensitive path conflict detected/);
+    expect(fs.existsSync(path.join(repoRoot, ".agents"))).toBe(false);
+  });
+
+  it("ignores an invalid unused command root for a normal skill", async () => {
+    // Given a layout whose skills root is valid but commands root is outside
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(bundleDir, "skills", "react", "SKILL.md"),
+      "---\nname: react\ndescription: React\n---\n",
+    );
+    const manifest: BundleManifest = {
+      tools: { codex: { skills: { path: "skills" } } },
+    };
+    const roots = new Map<string, string>([
+      ["skills", path.join(repoRoot, ".agents", "skills")],
+      ["commands", path.join(repoRoot, "..", "outside-commands")],
+    ]);
+    const pathLayout = {
+      ...PROJECT_TOOL_MATERIALIZATION_LAYOUT,
+      resolveToolTargetPath: (
+        _toolName: string,
+        targetName: Parameters<
+          typeof PROJECT_TOOL_MATERIALIZATION_LAYOUT.resolveToolTargetPath
+        >[1],
+      ) => roots.get(targetName) as string,
+    };
+
+    // When / Then both preview and materialization succeed
+    expect(
+      previewMaterializeBundleWriteTargets({
+        repoRoot,
+        bundleDir,
+        manifest,
+        pathLayout,
+      }),
+    ).toEqual([".agents/skills/react/SKILL.md"]);
+    await materializeBundle({ repoRoot, bundleDir, manifest, pathLayout });
+    expect(
+      fs.readFileSync(
+        path.join(repoRoot, ".agents", "skills", "react", "SKILL.md"),
+        "utf8",
+      ),
+    ).toContain("name: react");
+  });
+
   it("rejects a safe remap outside the selected target root", async () => {
     // Given a layout remapping the canonical skill into another directory
     const repoRoot = createTempDir("skul-repo-");
