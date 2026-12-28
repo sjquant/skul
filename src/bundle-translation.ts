@@ -696,7 +696,7 @@ function renderCodexSkillPolicy(allowImplicitInvocation: boolean): string {
 }
 
 const WINDOWS_RESERVED_DEVICE_NAME =
-  /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+  /^(?:con|prn|aux|nul|(?:com|lpt)(?:[1-9]|[¹²³]))(?:\.|$)/i;
 
 function skillDirectoryPath(tool: SkillTool, name: string): string {
   return `${targetBasePath(tool, "skills")}/${safePathSegment(name)}`;

@@ -113,7 +113,10 @@ interface CanonicalTargetItem {
 export function previewMaterializeBundleWriteTargets(
   options: BundleMaterializationScope,
 ): string[] {
-  const writeTargets = new Set<string>();
+  const writeTargets: Array<{
+    repoRelPath: string;
+    allowDuplicatePath?: boolean;
+  }> = [];
   const pathLayout = options.pathLayout ?? PROJECT_TOOL_MATERIALIZATION_LAYOUT;
   const toolEntries =
     options.tools && options.tools.length > 0
@@ -127,6 +130,8 @@ export function previewMaterializeBundleWriteTargets(
       const targetDefinition = getToolDefinition(toolName as ToolName)?.targets[
         targetName as ToolTargetName
       ];
+      const allowDuplicatePath =
+        targetName === "mcp" || targetName === "root_instruction";
 
       if (targetName === "mcp") {
         if (!isMcpItemSelected(options.itemSelectors)) {
@@ -140,7 +145,10 @@ export function previewMaterializeBundleWriteTargets(
         });
 
         if (repoRelativePath) {
-          writeTargets.add(repoRelativePath);
+          writeTargets.push({
+            repoRelPath: repoRelativePath,
+            allowDuplicatePath,
+          });
         }
 
         continue;
@@ -156,10 +164,14 @@ export function previewMaterializeBundleWriteTargets(
           sourcePath: target.path,
           toolName: toolName as ToolName,
           targetName: targetName as ToolTargetName,
+          repoRoot: options.repoRoot,
           pathLayout,
           resolvedBundleItemRefs: options.resolvedBundleItemRefs,
         })) {
-          writeTargets.add(repoRelativePath);
+          writeTargets.push({
+            repoRelPath: repoRelativePath,
+            allowDuplicatePath,
+          });
         }
 
         continue;
@@ -182,7 +194,10 @@ export function previewMaterializeBundleWriteTargets(
           pathLayout,
           resolvedBundleItemRefs: options.resolvedBundleItemRefs,
         })) {
-          writeTargets.add(repoRelativePath);
+          writeTargets.push({
+            repoRelPath: repoRelativePath,
+            allowDuplicatePath,
+          });
         }
 
         continue;
@@ -199,14 +214,18 @@ export function previewMaterializeBundleWriteTargets(
         disableModelInvocation: options.disableModelInvocation,
         resolvedBundleItemRefs: options.resolvedBundleItemRefs,
       })) {
-        writeTargets.add(repoRelativePath);
+        writeTargets.push({
+          repoRelPath: repoRelativePath,
+          allowDuplicatePath,
+        });
       }
     }
   }
 
-  const targets = Array.from(writeTargets);
-  assertNoCaseFoldedWritePathCollisions(targets);
-  return targets.sort((left, right) => left.localeCompare(right));
+  assertPlannedWritePathCollisions(writeTargets);
+  return Array.from(
+    new Set(writeTargets.map((target) => target.repoRelPath)),
+  ).sort((left, right) => left.localeCompare(right));
 }
 
 /** One file a plan will land on disk, with its content already resolved. */
@@ -215,6 +234,8 @@ interface PlannedFileWrite {
   content: string | Buffer;
   /** The source file's permission bits, so a copied executable stays executable. */
   mode?: number;
+  /** Shared outputs such as root instructions and merged MCP configs may repeat. */
+  allowDuplicatePath?: boolean;
 }
 
 interface BundleMaterializationPlan {
@@ -481,29 +502,76 @@ async function planBundleMaterialization(
     plans.set(toolName as ToolName, toolPlan);
   }
 
-  assertNoCaseFoldedWritePathCollisions(
-    Array.from(plans.values()).flatMap((toolPlan) =>
-      toolPlan.writes.map((write) => write.repoRelPath),
-    ),
+  assertPlannedWritePathCollisions(
+    Array.from(plans.values()).flatMap((toolPlan) => toolPlan.writes),
   );
 
   return { tools: plans, symlinks };
 }
 
-function assertNoCaseFoldedWritePathCollisions(paths: Iterable<string>): void {
-  const seen = new Map<string, string>();
+function assertPlannedWritePathCollisions(
+  entries: Iterable<{
+    repoRelPath: string;
+    allowDuplicatePath?: boolean;
+  }>,
+): void {
+  const files = new Map<
+    string,
+    { repoRelPath: string; allowDuplicatePath: boolean }
+  >();
+  const directories = new Map<string, string>();
 
-  for (const repoRelPath of paths) {
-    const foldedPath = repoRelPath.toLowerCase();
-    const existing = seen.get(foldedPath);
+  for (const entry of entries) {
+    const allowDuplicatePath = entry.allowDuplicatePath === true;
+    const foldedPath = entry.repoRelPath.toLowerCase();
+    const existingFile = files.get(foldedPath);
 
-    if (existing !== undefined && existing !== repoRelPath) {
-      throw new Error(
-        `Case-insensitive path conflict detected: ${existing} and ${repoRelPath}`,
-      );
+    if (existingFile) {
+      if (existingFile.repoRelPath !== entry.repoRelPath) {
+        throw new Error(
+          `Case-insensitive path conflict detected: ${existingFile.repoRelPath} and ${entry.repoRelPath}`,
+        );
+      }
+
+      if (!existingFile.allowDuplicatePath || !allowDuplicatePath) {
+        throw new Error(`Conflict detected: ${entry.repoRelPath}`);
+      }
     }
 
-    seen.set(foldedPath, repoRelPath);
+    if (directories.has(foldedPath)) {
+      throw new Error(`Conflict detected: ${entry.repoRelPath}`);
+    }
+
+    const segments = entry.repoRelPath.split("/");
+
+    for (let index = 1; index < segments.length; index++) {
+      const actualDir = segments.slice(0, index).join("/");
+      const foldedDir = actualDir.toLowerCase();
+      const existingDir = directories.get(foldedDir);
+
+      if (existingDir !== undefined) {
+        if (existingDir !== actualDir) {
+          throw new Error(
+            `Case-insensitive path conflict detected: ${existingDir} and ${actualDir}`,
+          );
+        }
+      } else {
+        directories.set(foldedDir, actualDir);
+      }
+
+      const fileAtDir = files.get(foldedDir);
+
+      if (fileAtDir) {
+        throw new Error(`Conflict detected: ${fileAtDir.repoRelPath}`);
+      }
+    }
+
+    if (!existingFile) {
+      files.set(foldedPath, {
+        repoRelPath: entry.repoRelPath,
+        allowDuplicatePath,
+      });
+    }
   }
 }
 
@@ -613,6 +681,7 @@ async function planRootInstructionTarget(options: {
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
   deferredWriteTargets?: Set<string>;
   composedRootInstructionContents: Record<string, string>;
+  allowDuplicatePath?: boolean;
   rootInstructionBaseContents?: Record<string, string>;
   rootInstructionMode?: RootInstructionMode;
   bundleName: string;
@@ -625,6 +694,19 @@ async function planRootInstructionTarget(options: {
 }): Promise<void> {
   if (options.targetName !== "root_instruction") {
     throw new Error(`Unsupported file target: ${options.targetName}`);
+  }
+
+  const expectedPath = resolveOptionalDirectoryTargetRoot({
+    pathLayout: options.pathLayout,
+    toolName: options.toolName,
+    targetName: options.targetName,
+    repoRoot: options.repoRoot,
+  });
+
+  if (expectedPath === null) {
+    throw new Error(
+      `Tool ${options.toolName} does not support ${options.targetName}`,
+    );
   }
 
   const translatedContentByPath = readTranslatedRootInstructionTargets({
@@ -642,6 +724,12 @@ async function planRootInstructionTarget(options: {
       options.toolName,
       origRelPath,
     );
+
+    if (repoRelPath !== expectedPath) {
+      throw new Error(
+        `Cannot write root instruction outside ${expectedPath}: ${repoRelPath}`,
+      );
+    }
 
     // Tools sharing one root-instruction file compose into a single write, which
     // every one of them still owns.
@@ -672,6 +760,7 @@ async function planRootInstructionTarget(options: {
       claimedWriteTargets: options.claimedWriteTargets,
       assertSafeWriteTarget: options.assertSafeWriteTarget,
       allowExistingFileOverwrite: true,
+      allowDuplicatePath: true,
       resolveFileConflict: options.resolveFileConflict,
       targetRoot: "",
     });
@@ -927,6 +1016,7 @@ async function foldMcpWriteIntoToolPlan(options: {
     claimedWriteTargets: options.claimedWriteTargets,
     assertSafeWriteTarget: options.assertSafeWriteTarget,
     allowExistingFileOverwrite: true,
+    allowDuplicatePath: true,
     ownsFile: created,
     resolveFileConflict: undefined,
     targetRoot: "",
@@ -2103,6 +2193,7 @@ function previewRootInstructionWriteTargets(options: {
   sourcePath: string;
   toolName: ToolName;
   targetName: ToolTargetName;
+  repoRoot: string;
   pathLayout: ToolMaterializationLayout;
   resolvedBundleItemRefs?: ReadonlyMap<string, ResolvedBundleItemRef>;
 }): string[] {
@@ -2110,9 +2201,34 @@ function previewRootInstructionWriteTargets(options: {
     throw new Error(`Unsupported file target: ${options.targetName}`);
   }
 
-  return Object.keys(readTranslatedRootInstructionTargets(options)).map((p) =>
-    remapTranslatedRepoRelPath(options.pathLayout, options.toolName, p),
-  );
+  const expectedPath = resolveOptionalDirectoryTargetRoot({
+    pathLayout: options.pathLayout,
+    toolName: options.toolName,
+    targetName: options.targetName,
+    repoRoot: options.repoRoot,
+  });
+
+  if (expectedPath === null) {
+    throw new Error(
+      `Tool ${options.toolName} does not support ${options.targetName}`,
+    );
+  }
+
+  return Object.keys(readTranslatedRootInstructionTargets(options)).map((p) => {
+    const repoRelPath = remapTranslatedRepoRelPath(
+      options.pathLayout,
+      options.toolName,
+      p,
+    );
+
+    if (repoRelPath !== expectedPath) {
+      throw new Error(
+        `Cannot write root instruction outside ${expectedPath}: ${repoRelPath}`,
+      );
+    }
+
+    return repoRelPath;
+  });
 }
 
 function resolveOptionalDirectoryTargetRoot(options: {
@@ -2149,6 +2265,7 @@ async function planTranslatedFile(options: {
   claimedWriteTargets: Set<string>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
   allowExistingFileOverwrite?: boolean;
+  allowDuplicatePath?: boolean;
   /** False for a shared file Skul merges into but never owns. */
   ownsFile?: boolean;
   resolveFileConflict:
@@ -2207,6 +2324,7 @@ async function planTranslatedFile(options: {
   options.toolPlan.writes.push({
     repoRelPath: currentRepoRelPath,
     content: options.content,
+    ...(options.allowDuplicatePath ? { allowDuplicatePath: true } : {}),
   });
   options.reservedDestinations.add(currentRepoRelPath);
   options.claimedWriteTargets.add(currentRepoRelPath);

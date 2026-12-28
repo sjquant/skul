@@ -614,6 +614,8 @@ describe("translateSkill", () => {
     ["con", "_con"],
     ["con.txt", "_con.txt"],
     ["COM1.md", "_COM1.md"],
+    ["COM¹", "_COM¹"],
+    ["LPT².txt", "_LPT².txt"],
   ])("sanitizes reserved device name %s in skill directories", (name, expected) => {
     // Given
     const files = {
