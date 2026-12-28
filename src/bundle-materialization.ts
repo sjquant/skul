@@ -345,7 +345,7 @@ async function planBundleMaterialization(
   // Repo-relative paths an earlier write in this run already claimed. Nothing is
   // on disk yet during planning, so this stands in for the filesystem when a
   // later target asks whether its destination is taken.
-  const claimedWriteTargets = new Set<string>();
+  const claimedWriteTargets = new Map<string, ToolName>();
   const pathLayout = options.pathLayout ?? PROJECT_TOOL_MATERIALIZATION_LAYOUT;
   const toolEntries =
     options.tools && options.tools.length > 0
@@ -693,7 +693,7 @@ async function planRootInstructionTarget(options: {
   targetName: ToolTargetName;
   repoRoot: string;
   toolPlan: PlannedToolWrites;
-  claimedWriteTargets: Set<string>;
+  claimedWriteTargets: Map<string, ToolName>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
   deferredWriteTargets?: Set<string>;
   composedRootInstructionContents: Record<string, string>;
@@ -1020,7 +1020,7 @@ async function foldMcpWriteIntoToolPlan(options: {
   repoRoot: string;
   toolName: ToolName;
   toolPlan: PlannedToolWrites;
-  claimedWriteTargets: Set<string>;
+  claimedWriteTargets: Map<string, ToolName>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
 }): Promise<void> {
   const { repoRelPath, content, serverNames, created } = options.plannedWrite;
@@ -1061,7 +1061,7 @@ async function planNativeTarget(options: {
   targetName: ToolTargetName;
   repoRoot: string;
   toolPlan: PlannedToolWrites;
-  claimedWriteTargets: Set<string>;
+  claimedWriteTargets: Map<string, ToolName>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
   resolveFileConflict:
     | ((conflictPath: string) => Promise<FileConflictResolution>)
@@ -1189,7 +1189,7 @@ async function planTranslatedItemFiles(options: {
   repoRoot: string;
   toolPlan: PlannedToolWrites;
   reservedDestinations: Set<string>;
-  claimedWriteTargets: Set<string>;
+  claimedWriteTargets: Map<string, ToolName>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
   resolveFileConflict:
     | ((conflictPath: string) => Promise<FileConflictResolution>)
@@ -1580,7 +1580,7 @@ async function planDirectoryCopy(options: {
   toolName: ToolName;
   toolPlan: PlannedToolWrites;
   reservedDestinations: Set<string>;
-  claimedWriteTargets: Set<string>;
+  claimedWriteTargets: Map<string, ToolName>;
   repoRoot: string;
   assertSafeWriteTarget: ((repoRelativePath: string) => void) | undefined;
   resolveFileConflict:
@@ -1628,7 +1628,7 @@ async function planFileCopy(options: {
   toolName: ToolName;
   toolPlan: PlannedToolWrites;
   reservedDestinations: Set<string>;
-  claimedWriteTargets: Set<string>;
+  claimedWriteTargets: Map<string, ToolName>;
   repoRoot: string;
   assertSafeWriteTarget: ((repoRelativePath: string) => void) | undefined;
   resolveFileConflict:
@@ -1644,6 +1644,19 @@ async function planFileCopy(options: {
     options.toolPlan,
   );
   if (symlinkAction === "skip") return;
+  const relativePath = path
+    .relative(options.targetRootAbsPath, options.destinationPath)
+    .split(path.sep)
+    .join("/");
+  if (options.reservedDestinations.has(relativePath)) {
+    throw new Error(`Conflict detected: ${relativePath}`);
+  }
+  const claimedBy = options.claimedWriteTargets.get(repoRelPath);
+  if (claimedBy !== undefined && claimedBy !== options.toolName) {
+    options.reservedDestinations.add(relativePath);
+    options.toolPlan.ownedFiles.push(repoRelPath);
+    return;
+  }
   await settleDestinationConflict({
     replacingSymlink: symlinkAction === "replace",
     destinationPath: options.destinationPath,
@@ -1667,13 +1680,8 @@ async function planFileCopy(options: {
     mode: fs.statSync(options.sourcePath).mode & 0o777,
     toolName: options.toolName,
   });
-  options.reservedDestinations.add(
-    path
-      .relative(options.targetRootAbsPath, options.destinationPath)
-      .split(path.sep)
-      .join("/"),
-  );
-  options.claimedWriteTargets.add(repoRelPath);
+  options.reservedDestinations.add(relativePath);
+  options.claimedWriteTargets.set(repoRelPath, options.toolName);
   options.toolPlan.ownedFiles.push(repoRelPath);
 }
 
@@ -1714,7 +1722,7 @@ async function settleDestinationConflict(options: {
   destinationPath: string;
   targetRootAbsPath: string;
   reservedDestinations: Set<string>;
-  claimedWriteTargets: Set<string>;
+  claimedWriteTargets: Map<string, ToolName>;
   repoRoot: string;
   resolveFileConflict:
     | ((conflictPath: string) => Promise<FileConflictResolution>)
@@ -1849,7 +1857,7 @@ async function planCanonicalTarget(options: {
   targetName: ToolTargetName;
   repoRoot: string;
   toolPlan: PlannedToolWrites;
-  claimedWriteTargets: Set<string>;
+  claimedWriteTargets: Map<string, ToolName>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
   resolveFileConflict:
     | ((conflictPath: string) => Promise<FileConflictResolution>)
@@ -2289,7 +2297,7 @@ async function planTranslatedFile(options: {
   toolName: ToolName;
   toolPlan: PlannedToolWrites;
   reservedDestinations: Set<string>;
-  claimedWriteTargets: Set<string>;
+  claimedWriteTargets: Map<string, ToolName>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
   allowExistingFileOverwrite?: boolean;
   allowDuplicatePath?: boolean;
@@ -2311,6 +2319,19 @@ async function planTranslatedFile(options: {
 
   if (options.reservedDestinations.has(currentRepoRelPath)) {
     throw new Error(`Conflict detected: ${currentRepoRelPath}`);
+  }
+
+  const claimedBy = options.claimedWriteTargets.get(currentRepoRelPath);
+  if (
+    claimedBy !== undefined &&
+    claimedBy !== options.toolName &&
+    options.allowExistingFileOverwrite !== true
+  ) {
+    options.reservedDestinations.add(currentRepoRelPath);
+    if (options.ownsFile !== false) {
+      options.toolPlan.ownedFiles.push(currentRepoRelPath);
+    }
+    return;
   }
 
   const symlinkAction = await planSymlinkConflict(
@@ -2355,7 +2376,7 @@ async function planTranslatedFile(options: {
     ...(options.allowDuplicatePath ? { allowDuplicatePath: true } : {}),
   });
   options.reservedDestinations.add(currentRepoRelPath);
-  options.claimedWriteTargets.add(currentRepoRelPath);
+  options.claimedWriteTargets.set(currentRepoRelPath, options.toolName);
 
   if (options.ownsFile !== false) {
     options.toolPlan.ownedFiles.push(currentRepoRelPath);

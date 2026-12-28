@@ -1920,6 +1920,45 @@ describe("materializeBundle – canonical skill source", () => {
     ).toMatch(/allow_implicit_invocation:\s*false/);
   });
 
+  it.each([
+    ["canonical", "skills"],
+    ["native", ".agents/skills"],
+  ])("shares one skill file across codex and antigravity from %s input", async (_label, sourceRoot) => {
+    // Given a skill bundle surfaced for both tools that share .agents/skills
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(bundleDir, sourceRoot, "react", "SKILL.md"),
+      "---\nname: react\ndescription: React patterns\n---\nBody.\n",
+    );
+    const manifest: BundleManifest = {
+      tools: {
+        codex: { skills: { path: sourceRoot } },
+        antigravity: { skills: { path: sourceRoot } },
+      },
+    };
+
+    // When previewed and materialized without a conflict resolver
+    expect(
+      previewMaterializeBundleWriteTargets({ repoRoot, bundleDir, manifest }),
+    ).toEqual([".agents/skills/react/SKILL.md"]);
+    const result = await materializeBundle({ repoRoot, bundleDir, manifest });
+
+    // Then both tools record ownership and the shared file is written once
+    expect(result.byTool.codex!.files).toEqual([
+      ".agents/skills/react/SKILL.md",
+    ]);
+    expect(result.byTool.antigravity!.files).toEqual([
+      ".agents/skills/react/SKILL.md",
+    ]);
+    expect(
+      fs.readFileSync(
+        path.join(repoRoot, ".agents/skills/react/SKILL.md"),
+        "utf8",
+      ),
+    ).toContain("React patterns");
+  });
+
   it("translates a canonical skill to opencode as a skill file", async () => {
     // Given
     const repoRoot = createTempDir("skul-repo-");
