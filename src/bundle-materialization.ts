@@ -113,11 +113,7 @@ interface CanonicalTargetItem {
 export function previewMaterializeBundleWriteTargets(
   options: BundleMaterializationScope,
 ): string[] {
-  const writeTargets: Array<{
-    repoRelPath: string;
-    toolName: ToolName;
-    allowDuplicatePath?: boolean;
-  }> = [];
+  const writeTargets: WriteTarget[] = [];
   const pathLayout = options.pathLayout ?? PROJECT_TOOL_MATERIALIZATION_LAYOUT;
   const toolEntries =
     options.tools && options.tools.length > 0
@@ -187,7 +183,7 @@ export function previewMaterializeBundleWriteTargets(
           target.path,
         )
       ) {
-        for (const repoRelativePath of previewNativeTargetWriteTargets({
+        for (const file of previewNativeTargetWriteTargets({
           bundleDir: options.bundleDir,
           sourcePath: target.path,
           toolName: toolName as ToolName,
@@ -198,7 +194,7 @@ export function previewMaterializeBundleWriteTargets(
           resolvedBundleItemRefs: options.resolvedBundleItemRefs,
         })) {
           writeTargets.push({
-            repoRelPath: repoRelativePath,
+            ...file,
             toolName: toolName as ToolName,
             allowDuplicatePath,
           });
@@ -207,7 +203,7 @@ export function previewMaterializeBundleWriteTargets(
         continue;
       }
 
-      for (const repoRelativePath of previewCanonicalTargetWriteTargets({
+      for (const file of previewCanonicalTargetWriteTargets({
         bundleDir: options.bundleDir,
         sourcePath: target.path,
         toolName: toolName as ToolName,
@@ -219,7 +215,7 @@ export function previewMaterializeBundleWriteTargets(
         resolvedBundleItemRefs: options.resolvedBundleItemRefs,
       })) {
         writeTargets.push({
-          repoRelPath: repoRelativePath,
+          ...file,
           toolName: toolName as ToolName,
           allowDuplicatePath,
         });
@@ -345,7 +341,7 @@ async function planBundleMaterialization(
   // Repo-relative paths an earlier write in this run already claimed. Nothing is
   // on disk yet during planning, so this stands in for the filesystem when a
   // later target asks whether its destination is taken.
-  const claimedWriteTargets = new Map<string, ToolName>();
+  const claimedWriteTargets = new Map<string, PlannedFileWrite>();
   const pathLayout = options.pathLayout ?? PROJECT_TOOL_MATERIALIZATION_LAYOUT;
   const toolEntries =
     options.tools && options.tools.length > 0
@@ -516,21 +512,43 @@ async function planBundleMaterialization(
   return { tools: plans, symlinks };
 }
 
+interface PreviewFile {
+  repoRelPath: string;
+  content?: string | Buffer;
+  sourcePath?: string;
+  mode?: number;
+}
+
+interface WriteTarget extends PreviewFile {
+  toolName: ToolName;
+  allowDuplicatePath?: boolean;
+}
+
+function readNativeFile(sourcePath: string) {
+  return {
+    content: fs.readFileSync(sourcePath),
+    mode: fs.statSync(sourcePath).mode & 0o777,
+  };
+}
+
+function assertMatchingWrites(first: PreviewFile, second: PreviewFile): void {
+  const a = first.sourcePath ? readNativeFile(first.sourcePath) : first;
+  const b = second.sourcePath ? readNativeFile(second.sourcePath) : second;
+  const sameContent =
+    typeof a.content === "string"
+      ? a.content === b.content
+      : Buffer.isBuffer(a.content) &&
+        Buffer.isBuffer(b.content) &&
+        a.content.equals(b.content);
+  if (a.mode !== b.mode || !sameContent) {
+    throw new Error(`Conflict detected: ${first.repoRelPath}`);
+  }
+}
+
 function assertPlannedWritePathCollisions(
-  entries: Iterable<{
-    repoRelPath: string;
-    toolName?: ToolName;
-    allowDuplicatePath?: boolean;
-  }>,
+  entries: Iterable<WriteTarget>,
 ): void {
-  const files = new Map<
-    string,
-    {
-      repoRelPath: string;
-      allowDuplicatePath: boolean;
-      toolName: ToolName | undefined;
-    }
-  >();
+  const files = new Map<string, WriteTarget>();
   const directories = new Map<string, string>();
 
   for (const entry of entries) {
@@ -545,11 +563,11 @@ function assertPlannedWritePathCollisions(
         );
       }
 
-      if (
-        (!existingFile.allowDuplicatePath || !allowDuplicatePath) &&
-        existingFile.toolName === entry.toolName
-      ) {
-        throw new Error(`Conflict detected: ${entry.repoRelPath}`);
+      if (!existingFile.allowDuplicatePath || !allowDuplicatePath) {
+        if (existingFile.toolName === entry.toolName) {
+          throw new Error(`Conflict detected: ${entry.repoRelPath}`);
+        }
+        assertMatchingWrites(existingFile, entry);
       }
     }
 
@@ -582,11 +600,7 @@ function assertPlannedWritePathCollisions(
     }
 
     if (!existingFile) {
-      files.set(foldedPath, {
-        repoRelPath: entry.repoRelPath,
-        allowDuplicatePath,
-        toolName: entry.toolName,
-      });
+      files.set(foldedPath, entry);
     }
   }
 }
@@ -693,11 +707,10 @@ async function planRootInstructionTarget(options: {
   targetName: ToolTargetName;
   repoRoot: string;
   toolPlan: PlannedToolWrites;
-  claimedWriteTargets: Map<string, ToolName>;
+  claimedWriteTargets: Map<string, PlannedFileWrite>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
   deferredWriteTargets?: Set<string>;
   composedRootInstructionContents: Record<string, string>;
-  allowDuplicatePath?: boolean;
   rootInstructionBaseContents?: Record<string, string>;
   rootInstructionMode?: RootInstructionMode;
   bundleName: string;
@@ -1020,7 +1033,7 @@ async function foldMcpWriteIntoToolPlan(options: {
   repoRoot: string;
   toolName: ToolName;
   toolPlan: PlannedToolWrites;
-  claimedWriteTargets: Map<string, ToolName>;
+  claimedWriteTargets: Map<string, PlannedFileWrite>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
 }): Promise<void> {
   const { repoRelPath, content, serverNames, created } = options.plannedWrite;
@@ -1061,7 +1074,7 @@ async function planNativeTarget(options: {
   targetName: ToolTargetName;
   repoRoot: string;
   toolPlan: PlannedToolWrites;
-  claimedWriteTargets: Map<string, ToolName>;
+  claimedWriteTargets: Map<string, PlannedFileWrite>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
   resolveFileConflict:
     | ((conflictPath: string) => Promise<FileConflictResolution>)
@@ -1083,7 +1096,7 @@ async function planNativeTarget(options: {
 
   const destinationDir = repoAbsPath(options.repoRoot, targetRoot);
   const reservedDestinations = new Set<string>();
-  const plannedTargetPaths = new Map<string, string>();
+  const plannedTargetPaths = new Set<string>();
 
   for (const item of listNativeTargetItems(options)) {
     const sourcePath = item.resolvedRef?.path ?? item.localPath;
@@ -1099,44 +1112,11 @@ async function planNativeTarget(options: {
         toolName: options.toolName,
         targetName: options.targetName,
       });
-      for (const origRelPath of Object.keys(translated)) {
-        assertUniqueTargetWritePath(
-          plannedTargetPaths,
-          remapTranslatedRepoRelPath(
-            options.pathLayout,
-            options.toolName,
-            origRelPath,
-          ),
-        );
-      }
-      const translatedTargetRoot = resolveTranslatedTargetRoot({
-        translated,
-        pathLayout: options.pathLayout,
-        toolName: options.toolName,
-        targetName: options.targetName,
-        repoRoot: options.repoRoot,
-      });
-      const translatedItemResolver =
-        options.targetName === "skills"
-          ? createTranslatedItemConflictResolver({
-              translated,
-              pathLayout: options.pathLayout,
-              toolName: options.toolName,
-              targetRoot: translatedTargetRoot,
-              resolveFileConflict: options.resolveFileConflict,
-            })
-          : options.resolveFileConflict;
       await planTranslatedItemFiles({
+        ...options,
         translated,
-        pathLayout: options.pathLayout,
-        toolName: options.toolName,
-        repoRoot: options.repoRoot,
-        toolPlan: options.toolPlan,
         reservedDestinations,
-        claimedWriteTargets: options.claimedWriteTargets,
-        assertSafeWriteTarget: options.assertSafeWriteTarget,
-        resolveFileConflict: translatedItemResolver,
-        targetRoot: translatedTargetRoot,
+        plannedTargetPaths,
       });
       continue;
     }
@@ -1189,19 +1169,28 @@ async function planTranslatedItemFiles(options: {
   repoRoot: string;
   toolPlan: PlannedToolWrites;
   reservedDestinations: Set<string>;
-  claimedWriteTargets: Map<string, ToolName>;
+  claimedWriteTargets: Map<string, PlannedFileWrite>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
   resolveFileConflict:
     | ((conflictPath: string) => Promise<FileConflictResolution>)
     | undefined;
-  targetRoot: string;
+  targetName: ToolTargetName;
+  plannedTargetPaths: Set<string>;
 }): Promise<void> {
-  for (const [origRelPath, content] of Object.entries(options.translated)) {
-    const repoRelPath = remapTranslatedRepoRelPath(
-      options.pathLayout,
-      options.toolName,
-      origRelPath,
-    );
+  const { targetRoot, files } = resolveTranslatedItem(
+    options,
+    options.plannedTargetPaths,
+  );
+  const resolveFileConflict =
+    options.targetName === "skills"
+      ? createItemScopedConflictResolver({
+          itemRelativePath: files[0].repoRelPath
+            .slice(targetRoot.length + 1)
+            .split("/")[0],
+          resolveFileConflict: options.resolveFileConflict,
+        })
+      : options.resolveFileConflict;
+  for (const { repoRelPath, content } of files) {
     await planTranslatedFile({
       repoRelPath,
       content,
@@ -1211,61 +1200,10 @@ async function planTranslatedItemFiles(options: {
       reservedDestinations: options.reservedDestinations,
       claimedWriteTargets: options.claimedWriteTargets,
       assertSafeWriteTarget: options.assertSafeWriteTarget,
-      resolveFileConflict: options.resolveFileConflict,
-      targetRoot: options.targetRoot,
+      resolveFileConflict,
+      targetRoot,
     });
   }
-}
-
-function firstTranslatedPathSegment(options: {
-  translated: Record<string, string>;
-  pathLayout: ToolMaterializationLayout;
-  toolName: ToolName;
-  targetRoot: string;
-}): string {
-  const firstPath = Object.keys(options.translated)[0];
-
-  if (!firstPath) {
-    throw new Error("Translated item has no output paths");
-  }
-
-  const repoRelPath = remapTranslatedRepoRelPath(
-    options.pathLayout,
-    options.toolName,
-    firstPath,
-  );
-  const relativePath = repoRelPath.slice(options.targetRoot.length + 1);
-  const slashIndex = relativePath.indexOf("/");
-
-  return slashIndex === -1 ? relativePath : relativePath.slice(0, slashIndex);
-}
-
-function createTranslatedItemConflictResolver(options: {
-  translated: Record<string, string>;
-  pathLayout: ToolMaterializationLayout;
-  toolName: ToolName;
-  targetRoot: string;
-  resolveFileConflict:
-    | ((conflictPath: string) => Promise<FileConflictResolution>)
-    | undefined;
-}): ((conflictPath: string) => Promise<FileConflictResolution>) | undefined {
-  return createItemScopedConflictResolver({
-    itemRelativePath: firstTranslatedPathSegment(options),
-    resolveFileConflict: options.resolveFileConflict,
-  });
-}
-
-function assertUniqueTargetWritePath(
-  seen: Map<string, string>,
-  repoRelPath: string,
-): void {
-  const foldedPath = repoRelPath.toLowerCase();
-
-  if (seen.has(foldedPath)) {
-    throw new Error(`Conflict detected: ${repoRelPath}`);
-  }
-
-  seen.set(foldedPath, repoRelPath);
 }
 
 function createItemScopedConflictResolver(options: {
@@ -1305,7 +1243,7 @@ function previewNativeTargetWriteTargets(options: {
   itemSelectors?: BundleItemSelector[];
   pathLayout: ToolMaterializationLayout;
   resolvedBundleItemRefs?: ReadonlyMap<string, ResolvedBundleItemRef>;
-}): string[] {
+}): PreviewFile[] {
   const targetRoot = resolveOptionalDirectoryTargetRoot({
     pathLayout: options.pathLayout,
     toolName: options.toolName,
@@ -1318,7 +1256,7 @@ function previewNativeTargetWriteTargets(options: {
   }
 
   const destinationDir = repoAbsPath(options.repoRoot, targetRoot);
-  const seenTranslatedTargets = new Map<string, string>();
+  const seenTranslatedTargets = new Set<string>();
 
   const toRepoRelative = (absolutePath: string): string => {
     const repoRelPath = repoRelPathOf(options.repoRoot, absolutePath);
@@ -1326,30 +1264,17 @@ function previewNativeTargetWriteTargets(options: {
     return repoRelPath;
   };
 
-  return listNativeTargetItems(options).flatMap((item) => {
+  return listNativeTargetItems(options).flatMap<PreviewFile>((item) => {
     if (item.resolvedRef?.description !== undefined) {
       const translated = translateCanonicalTargetItem({
         item,
         toolName: options.toolName,
         targetName: options.targetName,
       });
-      resolveTranslatedTargetRoot({
-        translated,
-        pathLayout: options.pathLayout,
-        toolName: options.toolName,
-        targetName: options.targetName,
-        repoRoot: options.repoRoot,
-      });
-
-      return Object.keys(translated).map((origRelPath) => {
-        const repoRelPath = remapTranslatedRepoRelPath(
-          options.pathLayout,
-          options.toolName,
-          origRelPath,
-        );
-        assertUniqueTargetWritePath(seenTranslatedTargets, repoRelPath);
-        return repoRelPath;
-      });
+      return resolveTranslatedItem(
+        { ...options, translated },
+        seenTranslatedTargets,
+      ).files;
     }
 
     const sourcePath = item.resolvedRef?.path ?? item.localPath;
@@ -1362,14 +1287,22 @@ function previewNativeTargetWriteTargets(options: {
     assertRepoRelativeWritePath(nativeRelativePath);
 
     if (item.kind === "directory") {
-      return listRelativeFiles(sourcePath).map((relativePath) =>
-        toRepoRelative(
+      return listRelativeFiles(sourcePath).map((relativePath) => ({
+        repoRelPath: toRepoRelative(
           path.join(destinationDir, nativeRelativePath, relativePath),
         ),
-      );
+        sourcePath: path.join(sourcePath, relativePath),
+      }));
     }
 
-    return [toRepoRelative(path.join(destinationDir, nativeRelativePath))];
+    return [
+      {
+        repoRelPath: toRepoRelative(
+          path.join(destinationDir, nativeRelativePath),
+        ),
+        sourcePath,
+      },
+    ];
   });
 }
 
@@ -1580,7 +1513,7 @@ async function planDirectoryCopy(options: {
   toolName: ToolName;
   toolPlan: PlannedToolWrites;
   reservedDestinations: Set<string>;
-  claimedWriteTargets: Map<string, ToolName>;
+  claimedWriteTargets: Map<string, PlannedFileWrite>;
   repoRoot: string;
   assertSafeWriteTarget: ((repoRelativePath: string) => void) | undefined;
   resolveFileConflict:
@@ -1628,7 +1561,7 @@ async function planFileCopy(options: {
   toolName: ToolName;
   toolPlan: PlannedToolWrites;
   reservedDestinations: Set<string>;
-  claimedWriteTargets: Map<string, ToolName>;
+  claimedWriteTargets: Map<string, PlannedFileWrite>;
   repoRoot: string;
   assertSafeWriteTarget: ((repoRelativePath: string) => void) | undefined;
   resolveFileConflict:
@@ -1651,8 +1584,14 @@ async function planFileCopy(options: {
   if (options.reservedDestinations.has(relativePath)) {
     throw new Error(`Conflict detected: ${relativePath}`);
   }
+  const write = {
+    repoRelPath,
+    toolName: options.toolName,
+    ...readNativeFile(options.sourcePath),
+  };
   const claimedBy = options.claimedWriteTargets.get(repoRelPath);
-  if (claimedBy !== undefined && claimedBy !== options.toolName) {
+  if (claimedBy !== undefined && claimedBy.toolName !== options.toolName) {
+    assertMatchingWrites(claimedBy, write);
     options.reservedDestinations.add(relativePath);
     options.toolPlan.ownedFiles.push(repoRelPath);
     return;
@@ -1674,14 +1613,9 @@ async function planFileCopy(options: {
     options.repoRoot,
   );
   options.assertSafeWriteTarget?.(repoRelPath);
-  options.toolPlan.writes.push({
-    repoRelPath,
-    content: fs.readFileSync(options.sourcePath),
-    mode: fs.statSync(options.sourcePath).mode & 0o777,
-    toolName: options.toolName,
-  });
+  options.toolPlan.writes.push(write);
   options.reservedDestinations.add(relativePath);
-  options.claimedWriteTargets.set(repoRelPath, options.toolName);
+  options.claimedWriteTargets.set(repoRelPath, write);
   options.toolPlan.ownedFiles.push(repoRelPath);
 }
 
@@ -1722,7 +1656,7 @@ async function settleDestinationConflict(options: {
   destinationPath: string;
   targetRootAbsPath: string;
   reservedDestinations: Set<string>;
-  claimedWriteTargets: Map<string, ToolName>;
+  claimedWriteTargets: Map<string, PlannedFileWrite>;
   repoRoot: string;
   resolveFileConflict:
     | ((conflictPath: string) => Promise<FileConflictResolution>)
@@ -1857,7 +1791,7 @@ async function planCanonicalTarget(options: {
   targetName: ToolTargetName;
   repoRoot: string;
   toolPlan: PlannedToolWrites;
-  claimedWriteTargets: Map<string, ToolName>;
+  claimedWriteTargets: Map<string, PlannedFileWrite>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
   resolveFileConflict:
     | ((conflictPath: string) => Promise<FileConflictResolution>)
@@ -1868,107 +1802,59 @@ async function planCanonicalTarget(options: {
   resolvedBundleItemRefs?: ReadonlyMap<string, ResolvedBundleItemRef>;
 }): Promise<void> {
   const reservedDestinations = new Set<string>();
-  const plannedTargetPaths = new Map<string, string>();
+  const plannedTargetPaths = new Set<string>();
 
   for (const item of listCanonicalTargetItems(options)) {
     const translated = translateCanonicalTargetItem({ ...options, item });
-    for (const origRelPath of Object.keys(translated)) {
-      assertUniqueTargetWritePath(
-        plannedTargetPaths,
-        remapTranslatedRepoRelPath(
-          options.pathLayout,
-          options.toolName,
-          origRelPath,
-        ),
-      );
-    }
-    const targetRoot = resolveTranslatedTargetRoot({
-      translated,
-      pathLayout: options.pathLayout,
-      toolName: options.toolName,
-      targetName: options.targetName,
-      repoRoot: options.repoRoot,
-    });
-    const itemResolveFileConflict =
-      options.targetName === "skills"
-        ? createTranslatedItemConflictResolver({
-            translated,
-            pathLayout: options.pathLayout,
-            toolName: options.toolName,
-            targetRoot,
-            resolveFileConflict: options.resolveFileConflict,
-          })
-        : options.resolveFileConflict;
-
     await planTranslatedItemFiles({
+      ...options,
       translated,
-      pathLayout: options.pathLayout,
-      toolName: options.toolName,
-      repoRoot: options.repoRoot,
-      toolPlan: options.toolPlan,
       reservedDestinations,
-      claimedWriteTargets: options.claimedWriteTargets,
-      assertSafeWriteTarget: options.assertSafeWriteTarget,
-      resolveFileConflict: itemResolveFileConflict,
-      targetRoot,
+      plannedTargetPaths,
     });
   }
 }
 
-function resolveTranslatedTargetRoot(options: {
-  translated: Record<string, string>;
-  pathLayout: ToolMaterializationLayout;
-  toolName: ToolName;
-  targetName: ToolTargetName;
-  repoRoot: string;
-}): string {
-  const candidateTargetNames: ToolTargetName[] =
-    options.targetName === "skills"
-      ? ["skills", "commands"]
-      : [options.targetName];
+function resolveTranslatedItem(
+  options: {
+    translated: Record<string, string>;
+    pathLayout: ToolMaterializationLayout;
+    toolName: ToolName;
+    targetName: ToolTargetName;
+    repoRoot: string;
+  },
+  seen: Set<string>,
+) {
   const translatedPaths = Object.keys(options.translated);
-  const remappedPaths = translatedPaths.map((origRelPath) =>
-    remapTranslatedRepoRelPath(
+  const commandRoot = getToolDefinition(options.toolName)?.targets.commands
+    ?.path;
+  const targetName =
+    options.targetName === "skills" &&
+    commandRoot &&
+    translatedPaths.every((file) => file.startsWith(`${commandRoot}/`))
+      ? "commands"
+      : options.targetName;
+  const root = resolveOptionalDirectoryTargetRoot({ ...options, targetName });
+  if (root === null) {
+    throw new Error(`Tool ${options.toolName} does not support ${targetName}`);
+  }
+  const files = translatedPaths.map((file) => {
+    const remapped = remapTranslatedRepoRelPath(
       options.pathLayout,
       options.toolName,
-      origRelPath,
-    ),
-  );
-  let declaredRoot: string | null = null;
-
-  for (const targetName of candidateTargetNames) {
-    const targetPath = options.pathLayout.resolveToolTargetPath(
-      options.toolName,
-      targetName,
-      options.repoRoot,
+      file,
     );
-
-    if (targetPath === null) {
-      continue;
+    if (!remapped.startsWith(`${root}/`)) {
+      throw new Error(
+        `Cannot resolve a ${options.toolName} target directory for translated paths: ${translatedPaths.join(", ")}`,
+      );
     }
-
-    const root = repoRelPathOf(options.repoRoot, targetPath);
-
-    if (targetName === options.targetName) {
-      assertRepoRelativeWritePath(root);
-      declaredRoot = root;
-    }
-
-    if (remappedPaths.every((filePath) => filePath.startsWith(`${root}/`))) {
-      assertRepoRelativeWritePath(root);
-      return root;
-    }
-  }
-
-  if (declaredRoot !== null) {
-    throw new Error(
-      `Cannot resolve a ${options.toolName} target directory for translated paths: ${translatedPaths.join(", ")}`,
-    );
-  }
-
-  throw new Error(
-    `Tool ${options.toolName} does not support ${options.targetName}`,
-  );
+    const folded = remapped.toLowerCase();
+    if (seen.has(folded)) throw new Error(`Conflict detected: ${remapped}`);
+    seen.add(folded);
+    return { repoRelPath: remapped, content: options.translated[file] };
+  });
+  return { targetRoot: root, files };
 }
 
 function listCanonicalTargetItems(options: {
@@ -2195,28 +2081,15 @@ function previewCanonicalTargetWriteTargets(options: {
   pathLayout: ToolMaterializationLayout;
   disableModelInvocation?: boolean;
   resolvedBundleItemRefs?: ReadonlyMap<string, ResolvedBundleItemRef>;
-}): string[] {
-  const writeTargets: string[] = [];
-  const seenTargets = new Map<string, string>();
+}): PreviewFile[] {
+  const writeTargets: PreviewFile[] = [];
+  const seenTargets = new Set<string>();
 
   for (const item of listCanonicalTargetItems(options)) {
     const translated = translateCanonicalTargetItem({ ...options, item });
-    resolveTranslatedTargetRoot({
-      translated,
-      pathLayout: options.pathLayout,
-      toolName: options.toolName,
-      targetName: options.targetName,
-      repoRoot: options.repoRoot,
-    });
-    for (const origRelPath of Object.keys(translated)) {
-      const repoRelPath = remapTranslatedRepoRelPath(
-        options.pathLayout,
-        options.toolName,
-        origRelPath,
-      );
-      assertUniqueTargetWritePath(seenTargets, repoRelPath);
-      writeTargets.push(repoRelPath);
-    }
+    writeTargets.push(
+      ...resolveTranslatedItem({ ...options, translated }, seenTargets).files,
+    );
   }
 
   return writeTargets;
@@ -2297,7 +2170,7 @@ async function planTranslatedFile(options: {
   toolName: ToolName;
   toolPlan: PlannedToolWrites;
   reservedDestinations: Set<string>;
-  claimedWriteTargets: Map<string, ToolName>;
+  claimedWriteTargets: Map<string, PlannedFileWrite>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
   allowExistingFileOverwrite?: boolean;
   allowDuplicatePath?: boolean;
@@ -2321,12 +2194,19 @@ async function planTranslatedFile(options: {
     throw new Error(`Conflict detected: ${currentRepoRelPath}`);
   }
 
+  const write = {
+    repoRelPath: currentRepoRelPath,
+    content: options.content,
+    toolName: options.toolName,
+    ...(options.allowDuplicatePath ? { allowDuplicatePath: true } : {}),
+  };
   const claimedBy = options.claimedWriteTargets.get(currentRepoRelPath);
   if (
     claimedBy !== undefined &&
-    claimedBy !== options.toolName &&
+    claimedBy.toolName !== options.toolName &&
     options.allowExistingFileOverwrite !== true
   ) {
+    assertMatchingWrites(claimedBy, write);
     options.reservedDestinations.add(currentRepoRelPath);
     if (options.ownsFile !== false) {
       options.toolPlan.ownedFiles.push(currentRepoRelPath);
@@ -2369,14 +2249,9 @@ async function planTranslatedFile(options: {
   }
 
   options.assertSafeWriteTarget?.(currentRepoRelPath);
-  options.toolPlan.writes.push({
-    repoRelPath: currentRepoRelPath,
-    content: options.content,
-    toolName: options.toolName,
-    ...(options.allowDuplicatePath ? { allowDuplicatePath: true } : {}),
-  });
+  options.toolPlan.writes.push(write);
   options.reservedDestinations.add(currentRepoRelPath);
-  options.claimedWriteTargets.set(currentRepoRelPath, options.toolName);
+  options.claimedWriteTargets.set(currentRepoRelPath, write);
 
   if (options.ownsFile !== false) {
     options.toolPlan.ownedFiles.push(currentRepoRelPath);
