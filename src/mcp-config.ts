@@ -339,11 +339,30 @@ export function readBundleMcpServers(options: {
   return parseMcpConfig(document);
 }
 
+export type McpServerConflictAction = "keep-existing" | "use-bundle";
+
+export interface McpServerConflict {
+  serverName: string;
+  configPath: string;
+}
+
+export interface McpServerConflictResolution {
+  action: McpServerConflictAction;
+}
+
+export type McpDisplacedServer =
+  | { format: "json"; value: unknown }
+  | { format: "toml"; content: string };
+
+export type McpDisplacedServers = Record<string, McpDisplacedServer>;
+
 export interface McpMergeResult {
   /** Full document text to write — JSON or TOML — including servers Skul does not own. */
   content: string;
   /** Server names Skul now owns in this file, recorded so removal can subtract them. */
   serverNames: string[];
+  /** Server entries replaced by this bundle, restored when it is removed. */
+  displacedServers: McpDisplacedServers;
 }
 
 /**
@@ -359,6 +378,7 @@ export function mergeMcpConfigDocument(options: {
   pluginPaths: McpPluginPaths;
   existingContent?: string;
   ownedServerNames?: string[];
+  conflictResolutions?: Record<string, McpServerConflictAction>;
   configPath?: string;
 }): McpMergeResult {
   return mergeRenderedMcpServers({
@@ -369,6 +389,9 @@ export function mergeMcpConfigDocument(options: {
       : {}),
     ...(options.ownedServerNames !== undefined
       ? { ownedServerNames: options.ownedServerNames }
+      : {}),
+    ...(options.conflictResolutions !== undefined
+      ? { conflictResolutions: options.conflictResolutions }
       : {}),
     ...(options.configPath !== undefined
       ? { configPath: options.configPath }
@@ -407,6 +430,32 @@ export function parseRenderedMcpServers(
   return servers as RenderedMcpServers;
 }
 
+/** Parses stored displaced server entries back out of registry JSON. */
+export function parseMcpDisplacedServers(
+  input: unknown,
+  label: string,
+): McpDisplacedServers {
+  const record = expectRecord(input, label);
+
+  return Object.fromEntries(
+    Object.entries(record).map(([serverName, rawEntry]) => {
+      const entry = expectRecord(rawEntry, `${label}.${serverName}`);
+
+      if (entry.format === "json" && "value" in entry) {
+        return [serverName, { format: "json", value: entry.value }];
+      }
+
+      if (entry.format === "toml" && typeof entry.content === "string") {
+        return [serverName, { format: "toml", content: entry.content }];
+      }
+
+      throw new Error(
+        `${label}.${serverName} must be a displaced JSON or TOML server entry`,
+      );
+    }),
+  );
+}
+
 /**
  * Translates servers into one tool's vocabulary without writing them.
  *
@@ -431,6 +480,51 @@ export function renderMcpServers(options: {
   );
 }
 
+/** Lists servers this bundle would collide with unless it already owns them. */
+export function findMcpServerCollisions(options: {
+  toolName: ToolName;
+  renderedServers: RenderedMcpServers;
+  existingContent?: string;
+  ownedServerNames?: string[];
+  configPath?: string;
+}): string[] {
+  const dialect = requireDialect(options.toolName);
+  const label = describeConfig(options.toolName, options.configPath);
+  const owned = new Set(options.ownedServerNames ?? []);
+  const serverNames = Object.keys(options.renderedServers);
+
+  if (dialect.format === "toml") {
+    const { before, blockBody, after } = splitTomlBlock(
+      options.existingContent ?? "",
+    );
+    const outsideBlock = `${before}\n${after}`;
+    const blockTables = parseTomlBlockTables(blockBody, dialect.serversKey);
+
+    return serverNames.filter((serverName) =>
+      isMcpServerCollision(
+        owned.has(serverName),
+        declaresTomlTable(outsideBlock, dialect.serversKey, serverName) ||
+          Object.hasOwn(blockTables, serverName),
+      ),
+    );
+  }
+
+  const document = parseExistingDocument(options.existingContent, label);
+  const container = readJsonServerContainer(document, dialect, label);
+  const existingServers = readServersObject(container, dialect, label);
+
+  return serverNames.filter((serverName) =>
+    isMcpServerCollision(
+      owned.has(serverName),
+      Object.hasOwn(existingServers, serverName),
+    ),
+  );
+}
+
+function isMcpServerCollision(owned: boolean, present: boolean): boolean {
+  return present && !owned;
+}
+
 /** Merges already-translated server entries into a tool's configuration document. */
 export function mergeRenderedMcpServers(options: {
   toolName: ToolName;
@@ -438,37 +532,74 @@ export function mergeRenderedMcpServers(options: {
   existingContent?: string;
   /** Names this bundle already owns here, which it may overwrite on re-apply. */
   ownedServerNames?: string[];
+  /** Choices for names that collide with sections this bundle does not own. */
+  conflictResolutions?: Record<string, McpServerConflictAction>;
   /** Repo-relative path of the document, used to name it in failures. */
   configPath?: string;
 }): McpMergeResult {
   const dialect = requireDialect(options.toolName);
-  const serverNames = Object.keys(options.renderedServers);
   const label = describeConfig(options.toolName, options.configPath);
   const owned = new Set(options.ownedServerNames ?? []);
 
   if (dialect.format === "toml") {
-    return {
-      content: mergeTomlBlock({
-        existingContent: options.existingContent ?? "",
-        tablePrefix: dialect.serversKey,
-        rendered: options.renderedServers,
-        owned,
-        label,
-      }),
-      serverNames,
-    };
+    return mergeTomlBlock({
+      existingContent: options.existingContent ?? "",
+      tablePrefix: dialect.serversKey,
+      rendered: options.renderedServers,
+      owned,
+      conflictResolutions: options.conflictResolutions,
+      label,
+    });
   }
 
   const document = parseExistingDocument(options.existingContent, label);
   const container = readJsonServerContainer(document, dialect, label);
   const existingServers = readServersObject(container, dialect, label);
+  const effectiveEntries: Array<[string, RenderedMcpServers[string]]> = [];
+  const displacedEntries: Array<[string, McpDisplacedServer]> = [];
 
-  for (const serverName of serverNames) {
-    if (Object.hasOwn(existingServers, serverName) && !owned.has(serverName)) {
-      throw new Error(
-        `MCP server "${serverName}" is already declared in ${label}.\nSkul will not replace a server it does not own: rename or remove that entry, or the one in the bundle.`,
-      );
+  for (const [serverName, rendered] of Object.entries(
+    options.renderedServers,
+  )) {
+    if (
+      isMcpServerCollision(
+        owned.has(serverName),
+        Object.hasOwn(existingServers, serverName),
+      )
+    ) {
+      const resolution = options.conflictResolutions?.[serverName];
+
+      if (!resolution) {
+        throw new Error(
+          `MCP server "${serverName}" is already declared in ${label}.\nSkul will not replace a server it does not own: rename or remove that entry, or the one in the bundle.`,
+        );
+      }
+
+      if (resolution === "keep-existing") {
+        continue;
+      }
+
+      displacedEntries.push([
+        serverName,
+        { format: "json", value: existingServers[serverName] },
+      ]);
     }
+
+    effectiveEntries.push([serverName, rendered]);
+  }
+
+  const effectiveServers = Object.fromEntries(effectiveEntries);
+  const displacedServers = Object.fromEntries(displacedEntries);
+
+  if (
+    Object.keys(options.renderedServers).length > 0 &&
+    effectiveEntries.length === 0
+  ) {
+    return {
+      content: options.existingContent ?? "",
+      serverNames: [],
+      displacedServers,
+    };
   }
 
   return {
@@ -477,11 +608,12 @@ export function mergeRenderedMcpServers(options: {
         ...container,
         [dialect.serversKey]: {
           ...existingServers,
-          ...options.renderedServers,
+          ...effectiveServers,
         },
       }),
     ),
-    serverNames,
+    serverNames: Object.keys(effectiveServers),
+    displacedServers,
   };
 }
 
@@ -508,51 +640,200 @@ function mergeTomlBlock(options: {
   tablePrefix: string;
   rendered: Record<string, Record<string, unknown>>;
   owned: Set<string>;
+  conflictResolutions?: Record<string, McpServerConflictAction>;
   label: string;
-}): string {
-  const { before, blockBody, after } = splitTomlBlock(options.existingContent);
-  const outsideBlock = `${before}\n${after}`;
+}): McpMergeResult {
+  let { before, blockBody, after } = splitTomlBlock(options.existingContent);
+  const blockTables = parseTomlBlockTables(blockBody, options.tablePrefix);
+  const blockEntries: Array<[string, Record<string, unknown>]> = [];
+  const displacedEntries: Array<[string, McpDisplacedServer]> = [];
+  const serverNames: string[] = [];
 
-  for (const serverName of Object.keys(options.rendered)) {
+  for (const [serverName, fields] of Object.entries(options.rendered)) {
     if (!/^[A-Za-z0-9_.-]+$/.test(serverName)) {
       throw new Error(
         `MCP server name "${serverName}" cannot be written to a TOML configuration.\nUse only letters, digits, hyphens, underscores, and periods.`,
       );
     }
 
-    if (
-      !options.owned.has(serverName) &&
-      declaresTomlTable(outsideBlock, options.tablePrefix, serverName)
-    ) {
-      throw new Error(
-        `MCP server "${serverName}" is already declared in ${options.label} outside Skul's managed block.\nSkul will not create a duplicate [${options.tablePrefix}.${serverName}] table: rename or remove that entry, or the one in the bundle.`,
+    const owned = options.owned.has(serverName);
+    const hasOutsideTable =
+      declaresTomlTable(before, options.tablePrefix, serverName) ||
+      declaresTomlTable(after, options.tablePrefix, serverName);
+
+    if (hasOutsideTable) {
+      if (isMcpServerCollision(owned, hasOutsideTable)) {
+        const resolution = options.conflictResolutions?.[serverName];
+
+        if (!resolution) {
+          throw new Error(
+            `MCP server "${serverName}" is already declared in ${options.label} outside Skul's managed block.\nSkul will not create a duplicate [${options.tablePrefix}.${serverName}] table: rename or remove that entry, or the one in the bundle.`,
+          );
+        }
+
+        if (resolution === "keep-existing") {
+          continue;
+        }
+      }
+
+      const renderedTable = renderTomlTable(
+        options.tablePrefix,
+        serverName,
+        fields,
       );
+      const replacedBefore = replaceTomlServerTable({
+        content: before,
+        tablePrefix: options.tablePrefix,
+        serverName,
+        replacement: renderedTable,
+      });
+
+      if (replacedBefore) {
+        before = replacedBefore.content;
+        displacedEntries.push([
+          serverName,
+          { format: "toml", content: replacedBefore.previous },
+        ]);
+      } else {
+        const replacedAfter = replaceTomlServerTable({
+          content: after,
+          tablePrefix: options.tablePrefix,
+          serverName,
+          replacement: renderedTable,
+        });
+
+        if (!replacedAfter) {
+          throw new Error(
+            `MCP server "${serverName}" is already declared in ${options.label} outside Skul's managed block.`,
+          );
+        }
+
+        after = replacedAfter.content;
+        displacedEntries.push([
+          serverName,
+          { format: "toml", content: replacedAfter.previous },
+        ]);
+      }
+
+      delete blockTables[serverName];
+      serverNames.push(serverName);
+      continue;
     }
+
+    if (isMcpServerCollision(owned, Object.hasOwn(blockTables, serverName))) {
+      const resolution = options.conflictResolutions?.[serverName];
+
+      if (!resolution) {
+        throw new Error(
+          `MCP server "${serverName}" is already declared in ${options.label}.\nSkul will not replace a server it does not own: rename or remove that entry, or the one in the bundle.`,
+        );
+      }
+
+      if (resolution === "keep-existing") {
+        continue;
+      }
+
+      displacedEntries.push([
+        serverName,
+        { format: "toml", content: blockTables[serverName] },
+      ]);
+    }
+
+    blockEntries.push([serverName, fields]);
+    serverNames.push(serverName);
+  }
+
+  const displacedServers = Object.fromEntries(displacedEntries);
+
+  if (Object.keys(options.rendered).length > 0 && serverNames.length === 0) {
+    return {
+      content: options.existingContent,
+      serverNames: [],
+      displacedServers,
+    };
   }
 
   const tables = {
-    ...parseTomlBlockTables(blockBody, options.tablePrefix),
+    ...blockTables,
     ...Object.fromEntries(
-      Object.entries(options.rendered).map(([serverName, fields]) => [
+      blockEntries.map(([serverName, fields]) => [
         serverName,
         renderTomlTable(options.tablePrefix, serverName, fields),
       ]),
     ),
   };
 
-  return joinTomlDocument(before, renderTomlBlock(tables), after);
+  return {
+    content: joinTomlDocument(
+      before,
+      Object.keys(tables).length > 0 ? renderTomlBlock(tables) : "",
+      after,
+    ),
+    serverNames,
+    displacedServers,
+  };
 }
 
 function subtractTomlBlock(options: {
   existingContent: string;
   tablePrefix: string;
   serverNames: string[];
+  displacedServers?: McpDisplacedServers;
 }): McpSubtractResult {
-  const { before, blockBody, after } = splitTomlBlock(options.existingContent);
+  let { before, blockBody, after } = splitTomlBlock(options.existingContent);
   const tables = parseTomlBlockTables(blockBody, options.tablePrefix);
 
   for (const serverName of options.serverNames) {
-    delete tables[serverName];
+    const displaced = options.displacedServers?.[serverName];
+
+    if (Object.hasOwn(tables, serverName)) {
+      delete tables[serverName];
+
+      if (displaced) {
+        if (displaced.format !== "toml") {
+          throw new Error(
+            `Stored displaced server "${serverName}" is not a TOML declaration`,
+          );
+        }
+
+        tables[serverName] = displaced.content;
+      }
+
+      continue;
+    }
+
+    if (!displaced) {
+      continue;
+    }
+
+    if (displaced.format !== "toml") {
+      throw new Error(
+        `Stored displaced server "${serverName}" is not a TOML declaration`,
+      );
+    }
+
+    const replacedBefore = replaceTomlServerTable({
+      content: before,
+      tablePrefix: options.tablePrefix,
+      serverName,
+      replacement: displaced.content,
+    });
+
+    if (replacedBefore) {
+      before = replacedBefore.content;
+      continue;
+    }
+
+    const replacedAfter = replaceTomlServerTable({
+      content: after,
+      tablePrefix: options.tablePrefix,
+      serverName,
+      replacement: displaced.content,
+    });
+
+    if (replacedAfter) {
+      after = replacedAfter.content;
+    }
   }
 
   const remainingBlock =
@@ -626,8 +907,43 @@ function parseTomlBlockTables(
  * check read headers through here so they cannot disagree about what
  * `[mcp_servers.docs]` means.
  */
+function stripTomlComment(line: string): string {
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+
+  for (let index = 0; index < line.length; index++) {
+    const character = line[index];
+
+    if (quote === '"') {
+      if (escaped) {
+        escaped = false;
+      } else if (character === "\\") {
+        escaped = true;
+      } else if (character === '"') {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (quote === "'") {
+      if (character === "'") {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (character === '"' || character === "'") {
+      quote = character;
+    } else if (character === "#") {
+      return line.slice(0, index);
+    }
+  }
+
+  return line;
+}
+
 function matchTomlTableHeader(line: string): string[] | null {
-  const trimmed = line.trim();
+  const trimmed = stripTomlComment(line).trim();
 
   // `[[x]]` declares an array of tables, which is not a shape MCP servers use.
   if (!trimmed.startsWith("[") || trimmed.startsWith("[[")) {
@@ -700,6 +1016,192 @@ function declaresTomlTable(
       header[1] === serverName
     );
   });
+}
+
+interface TomlScanState {
+  depth: number;
+  multilineDelimiter: '"""' | "'''" | null;
+}
+
+function findTomlServerTableRange(
+  lines: string[],
+  tablePrefix: string,
+  serverName: string,
+): { start: number; end: number } | null {
+  const state: TomlScanState = {
+    depth: 0,
+    multilineDelimiter: null,
+  };
+  let start = -1;
+  let lastContentLine = -1;
+
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    const atTopLevel = state.depth === 0 && state.multilineDelimiter === null;
+
+    if (atTopLevel) {
+      const header = matchTomlTableHeader(line.trim());
+
+      if (header !== null) {
+        const belongs =
+          header.length >= 2 &&
+          header[0] === tablePrefix &&
+          header[1] === serverName;
+
+        if (start === -1) {
+          if (belongs) {
+            start = index;
+            lastContentLine = index;
+          }
+          continue;
+        }
+
+        if (!belongs) {
+          break;
+        }
+
+        lastContentLine = index;
+        continue;
+      }
+    }
+
+    if (start !== -1) {
+      const trimmed = line.trim();
+
+      if (
+        state.depth > 0 ||
+        state.multilineDelimiter !== null ||
+        (trimmed !== "" && !trimmed.startsWith("#"))
+      ) {
+        lastContentLine = index;
+      }
+    }
+
+    scanTomlLineState(line, state);
+  }
+
+  if (start === -1) {
+    return null;
+  }
+
+  return { start, end: lastContentLine + 1 };
+}
+
+function scanTomlLineState(line: string, state: TomlScanState): void {
+  let index = 0;
+
+  while (index < line.length) {
+    if (state.multilineDelimiter === '"""') {
+      let closed = false;
+
+      while (index < line.length) {
+        if (line[index] === "\\") {
+          index += 2;
+          continue;
+        }
+
+        if (line.startsWith('"""', index)) {
+          state.multilineDelimiter = null;
+          index += 3;
+          closed = true;
+          break;
+        }
+
+        index += 1;
+      }
+
+      if (!closed) {
+        return;
+      }
+      continue;
+    }
+
+    if (state.multilineDelimiter === "'''") {
+      const close = line.indexOf("'''", index);
+
+      if (close === -1) {
+        return;
+      }
+
+      state.multilineDelimiter = null;
+      index = close + 3;
+      continue;
+    }
+
+    const character = line[index];
+
+    if (character === "#") {
+      return;
+    }
+
+    if (line.startsWith('"""', index)) {
+      state.multilineDelimiter = '"""';
+      index += 3;
+      continue;
+    }
+
+    if (line.startsWith("'''", index)) {
+      state.multilineDelimiter = "'''";
+      index += 3;
+      continue;
+    }
+
+    if (character === '"' || character === "'") {
+      const quote = character;
+      index += 1;
+
+      while (index < line.length) {
+        const current = line[index];
+
+        if (quote === '"' && current === "\\") {
+          index += 2;
+          continue;
+        }
+
+        index += 1;
+
+        if (current === quote) {
+          break;
+        }
+      }
+      continue;
+    }
+
+    if (character === "[" || character === "{") {
+      state.depth += 1;
+    } else if ((character === "]" || character === "}") && state.depth > 0) {
+      state.depth -= 1;
+    }
+
+    index += 1;
+  }
+}
+
+function replaceTomlServerTable(options: {
+  content: string;
+  tablePrefix: string;
+  serverName: string;
+  replacement: string;
+}): { content: string; previous: string } | null {
+  const lines = options.content.split("\n");
+  const range = findTomlServerTableRange(
+    lines,
+    options.tablePrefix,
+    options.serverName,
+  );
+
+  if (!range) {
+    return null;
+  }
+
+  const previous = lines.slice(range.start, range.end).join("\n");
+  const content = [
+    ...lines.slice(0, range.start),
+    ...options.replacement.split("\n"),
+    ...lines.slice(range.end),
+  ].join("\n");
+
+  return { content, previous };
 }
 
 function renderTomlTable(
@@ -792,6 +1294,7 @@ export function subtractMcpConfigServers(options: {
   toolName: ToolName;
   existingContent: string;
   serverNames: string[];
+  displacedServers?: McpDisplacedServers;
   configPath?: string;
 }): McpSubtractResult {
   const dialect = requireDialect(options.toolName);
@@ -802,15 +1305,33 @@ export function subtractMcpConfigServers(options: {
       existingContent: options.existingContent,
       tablePrefix: dialect.serversKey,
       serverNames: options.serverNames,
+      displacedServers: options.displacedServers,
     });
   }
 
   const document = parseExistingDocument(options.existingContent, label);
   const container = readJsonServerContainer(document, dialect, label);
+  const existingServers = readServersObject(container, dialect, label);
   const remainingServers = Object.fromEntries(
-    Object.entries(readServersObject(container, dialect, label)).filter(
-      ([serverName]) => !options.serverNames.includes(serverName),
-    ),
+    Object.entries(existingServers).flatMap(([serverName, value]) => {
+      if (!options.serverNames.includes(serverName)) {
+        return [[serverName, value]];
+      }
+
+      const displaced = options.displacedServers?.[serverName];
+
+      if (!displaced) {
+        return [];
+      }
+
+      if (displaced.format !== "json") {
+        throw new Error(
+          `Stored displaced server "${serverName}" is not a JSON declaration`,
+        );
+      }
+
+      return [[serverName, displaced.value]];
+    }),
   );
 
   if (Object.keys(remainingServers).length > 0) {

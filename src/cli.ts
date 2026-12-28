@@ -7,6 +7,10 @@ import {
   type BundleItemSelector,
   normalizeBundleItemSelector,
 } from "./bundle-items";
+import type {
+  McpServerConflict,
+  McpServerConflictResolution,
+} from "./mcp-config";
 import { parseNpmSourceSpec } from "./npm-source";
 import type { RootInstructionMode } from "./registry";
 import type { SourceFetchProgress } from "./source-fetch-progress";
@@ -153,6 +157,9 @@ export interface PromptClient {
   ): Promise<string[]>;
   selectAgents(availableAgents: ToolName[]): Promise<ToolName[]>;
   resolveFileConflict(conflictPath: string): Promise<FileConflictResolution>;
+  resolveMcpServerConflict(
+    conflict: McpServerConflict,
+  ): Promise<McpServerConflictResolution>;
   resolveSymlinkConflict(
     conflictPath: string,
     target: string,
@@ -319,6 +326,13 @@ export function createHeadlessPromptClient(): PromptClient {
         `Conflict on ${conflictPath}: file already exists (headless mode)\nHint: run interactively to confirm overwrite`,
       );
     },
+    async resolveMcpServerConflict(
+      conflict: McpServerConflict,
+    ): Promise<McpServerConflictResolution> {
+      throw new Error(
+        `MCP server "${conflict.serverName}" is already declared in ${conflict.configPath} (headless mode)\nHint: run interactively to keep the existing server or use the bundle's`,
+      );
+    },
     async confirmManagedFileRemoval(
       conflictPath: string,
       operation: "reset" | "replace" | "remove",
@@ -471,6 +485,35 @@ export function createPromptClientForSelections(
 
       return { action: "overwrite" };
     },
+    async resolveMcpServerConflict(
+      conflict: McpServerConflict,
+    ): Promise<McpServerConflictResolution> {
+      const { isCancel, select } = await loadPrompts();
+      const action = await select<"keep-existing" | "use-bundle" | "cancel">({
+        message: `MCP server "${conflict.serverName}" is already declared in ${conflict.configPath}`,
+        options: [
+          {
+            value: "keep-existing",
+            label: "Keep existing",
+            hint: "leave the existing server untouched",
+          },
+          {
+            value: "use-bundle",
+            label: "Use bundle's",
+            hint: "replace it; removing the bundle restores the existing server",
+          },
+          { value: "cancel", label: "Cancel" },
+        ],
+      });
+
+      if (isCancel(action) || action === "cancel") {
+        throw new PromptCancelledError(
+          `MCP server conflict cancelled: ${conflict.serverName}`,
+        );
+      }
+
+      return { action };
+    },
     async confirmManagedFileRemoval(
       conflictPath: string,
       operation: "reset" | "replace" | "remove",
@@ -543,6 +586,7 @@ export function createHelpText(command?: CommandName): string {
     selectBundleItemChoices: async () => [],
     selectAgents: async (agents) => agents,
     resolveFileConflict: async () => ({ action: "overwrite" }),
+    resolveMcpServerConflict: async () => ({ action: "use-bundle" }),
     resolveSymlinkConflict: async () => ({ action: "skip" }),
     confirmManagedFileRemoval: async () => true,
   });

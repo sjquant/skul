@@ -23,9 +23,15 @@ import type {
 } from "./cli";
 import { findSymlinkInPath, pathDepth, writeFileAtomic } from "./fs-utils";
 import {
+  findMcpServerCollisions,
+  type McpDisplacedServer,
+  type McpDisplacedServers,
   type McpServer,
-  mergeMcpConfigDocument,
+  type McpServerConflictAction,
+  type McpServerConflictResolution,
+  mergeRenderedMcpServers,
   readBundleMcpServers,
+  renderMcpServers,
   resolveMcpPluginPaths,
   supportsMcpConfig,
 } from "./mcp-config";
@@ -68,6 +74,8 @@ export interface MaterializeBundleResult {
         directories: string[];
         /** MCP server names now owned in each shared configuration file. */
         mcpServers: Record<string, string[]>;
+        /** Original entries Skul replaced, restored when the bundle is removed. */
+        mcpDisplacedServers: Record<string, McpDisplacedServers>;
       }
     >
   >;
@@ -110,17 +118,32 @@ interface CanonicalTargetItem {
  * root-instruction targets before it removes existing managed files or writes
  * new content.
  */
+function selectedMaterializationToolEntries(
+  scope: BundleMaterializationScope,
+): Array<[string, NonNullable<BundleManifest["tools"][ToolName]>]> {
+  const tools = scope.tools;
+
+  return tools && tools.length > 0
+    ? Object.entries(scope.manifest.tools).filter(([toolName]) =>
+        tools.includes(toolName as ToolName),
+      )
+    : Object.entries(scope.manifest.tools);
+}
+
+function mcpSourcesFromToolEntries(
+  toolEntries: ReturnType<typeof selectedMaterializationToolEntries>,
+): ReadonlyArray<readonly [ToolName, string]> {
+  return toolEntries.flatMap(([toolName, targets]) =>
+    targets?.mcp ? [[toolName as ToolName, targets.mcp.path] as const] : [],
+  );
+}
+
 export function previewMaterializeBundleWriteTargets(
   options: BundleMaterializationScope,
 ): string[] {
   const writeTargets: WriteTarget[] = [];
   const pathLayout = options.pathLayout ?? PROJECT_TOOL_MATERIALIZATION_LAYOUT;
-  const toolEntries =
-    options.tools && options.tools.length > 0
-      ? Object.entries(options.manifest.tools).filter(([toolName]) =>
-          options.tools!.includes(toolName as ToolName),
-        )
-      : Object.entries(options.manifest.tools);
+  const toolEntries = selectedMaterializationToolEntries(options);
 
   for (const [toolName, targets] of toolEntries) {
     for (const [targetName, target] of Object.entries(targets)) {
@@ -262,6 +285,8 @@ interface PlannedToolWrites {
   createdMcpDirectories: Set<string>;
   /** MCP server names this tool now owns in each shared configuration file. */
   mcpServers: Record<string, string[]>;
+  /** Original entries Skul replaced, keyed by configuration file. */
+  mcpDisplacedServers: Record<string, McpDisplacedServers>;
 }
 
 export interface MaterializeBundleOptions extends BundleMaterializationScope {
@@ -289,6 +314,7 @@ export interface MaterializeBundleOptions extends BundleMaterializationScope {
   resolveFileConflict?: (
     conflictPath: string,
   ) => Promise<FileConflictResolution>;
+  resolveMcpServerConflict?: PromptClient["resolveMcpServerConflict"];
   /** Skul's bundle cache root, used to derive the bundle's ${PLUGIN_DATA} directory. */
   libraryDir?: string;
   /**
@@ -300,6 +326,13 @@ export interface MaterializeBundleOptions extends BundleMaterializationScope {
    * a previous result can feed it straight back on a refresh.
    */
   existingMcpServers?: Record<string, string[]>;
+  /**
+   * Original entries the bundle displaced in files it still owns. Carried
+   * through a refresh so removing the bundle still restores what it replaced.
+   */
+  existingMcpDisplacedServers?: Record<string, McpDisplacedServers>;
+  /** MCP servers other installed bundles own, keyed by config path and name. */
+  otherMcpServerOwners?: Record<string, Record<string, string>>;
 }
 
 /**
@@ -343,12 +376,7 @@ async function planBundleMaterialization(
   // later target asks whether its destination is taken.
   const claimedWriteTargets = new Map<string, PlannedFileWrite>();
   const pathLayout = options.pathLayout ?? PROJECT_TOOL_MATERIALIZATION_LAYOUT;
-  const toolEntries =
-    options.tools && options.tools.length > 0
-      ? Object.entries(options.manifest.tools).filter(([toolName]) =>
-          options.tools!.includes(toolName as ToolName),
-        )
-      : Object.entries(options.manifest.tools);
+  const toolEntries = selectedMaterializationToolEntries(options);
   const composedRootInstructionContents = isRootInstructionItemSelected(
     options.itemSelectors,
   )
@@ -364,19 +392,27 @@ async function planBundleMaterialization(
       })
     : {};
   const plannedMcpWrites = isMcpItemSelected(options.itemSelectors)
-    ? planMcpTargetWrites({
+    ? await planMcpTargetWrites({
         bundleDir: options.bundleDir,
         repoRoot: options.repoRoot,
-        mcpSources: toolEntries.flatMap(([toolName, targets]) =>
-          targets.mcp
-            ? [[toolName as ToolName, targets.mcp.path] as const]
-            : [],
-        ),
+        mcpSources: mcpSourcesFromToolEntries(toolEntries),
         pathLayout,
         ...(options.libraryDir ? { libraryDir: options.libraryDir } : {}),
         ...(options.existingMcpServers
           ? { existingMcpServers: options.existingMcpServers }
           : {}),
+        ...(options.existingMcpDisplacedServers
+          ? {
+              existingMcpDisplacedServers: options.existingMcpDisplacedServers,
+            }
+          : {}),
+        ...(options.resolveMcpServerConflict
+          ? { resolveMcpServerConflict: options.resolveMcpServerConflict }
+          : {}),
+        ...(options.otherMcpServerOwners
+          ? { otherMcpServerOwners: options.otherMcpServerOwners }
+          : {}),
+        ...(options.bundleName ? { bundleName: options.bundleName } : {}),
         ...(options.deferredWriteTargets
           ? { deferredWriteTargets: options.deferredWriteTargets }
           : {}),
@@ -397,6 +433,7 @@ async function planBundleMaterialization(
       ownedDirectories: new Set<string>(),
       createdMcpDirectories: new Set<string>(),
       mcpServers: {},
+      mcpDisplacedServers: {},
     };
 
     for (const [targetName, target] of Object.entries(targets)) {
@@ -636,6 +673,7 @@ function applyBundleMaterializationPlan(
       sharedFiles: Array.from(toolPlan.sharedFiles).sort(shallowestFirst),
       directories: Array.from(toolPlan.ownedDirectories).sort(deepestFirst),
       mcpServers: toolPlan.mcpServers,
+      mcpDisplacedServers: toolPlan.mcpDisplacedServers,
     };
     for (const filePath of toolPlan.createdMcpFiles) {
       createdMcpFiles.add(filePath);
@@ -850,6 +888,7 @@ interface PlannedMcpWrite {
   repoRelPath: string;
   content: string;
   serverNames: string[];
+  displacedServers: McpDisplacedServers;
   /** True when Skul is bringing the file into existence, and so owns it. */
   created: boolean;
 }
@@ -863,16 +902,20 @@ interface PlannedMcpWrite {
  * remove them. Planning all of them up front makes the MCP step either succeed
  * or touch nothing.
  */
-function planMcpTargetWrites(options: {
+async function planMcpTargetWrites(options: {
   bundleDir: string;
   repoRoot: string;
   mcpSources: ReadonlyArray<readonly [ToolName, string]>;
   pathLayout: ToolMaterializationLayout;
   libraryDir?: string;
+  bundleName?: string;
   existingMcpServers?: Record<string, string[]>;
+  existingMcpDisplacedServers?: Record<string, McpDisplacedServers>;
+  resolveMcpServerConflict?: PromptClient["resolveMcpServerConflict"];
+  otherMcpServerOwners?: Record<string, Record<string, string>>;
   deferredWriteTargets?: Set<string>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
-}): Map<ToolName, PlannedMcpWrite> {
+}): Promise<Map<ToolName, PlannedMcpWrite>> {
   const plans = new Map<ToolName, PlannedMcpWrite>();
   const claimedPaths = new Set<string>();
   const declarationsBySource = new Map<string, Record<string, McpServer>>();
@@ -917,28 +960,160 @@ function planMcpTargetWrites(options: {
     if (toolName === "zcode" && Object.keys(servers).length > 0) {
       assertZcodeMcpFallbackPreserved(options.repoRoot, existingContent);
     }
-    const merged = mergeMcpConfigDocument({
+
+    const pluginPaths = resolveMcpPluginPaths({
+      bundleDir: options.bundleDir,
+      ...(options.libraryDir ? { libraryDir: options.libraryDir } : {}),
+    });
+    const renderedServers = renderMcpServers({
       toolName,
       servers,
-      pluginPaths: resolveMcpPluginPaths({
-        bundleDir: options.bundleDir,
-        ...(options.libraryDir ? { libraryDir: options.libraryDir } : {}),
-      }),
+      pluginPaths,
+    });
+    const ownedServerNames = options.existingMcpServers?.[repoRelPath] ?? [];
+    const existingDisplacedServers =
+      options.existingMcpDisplacedServers?.[repoRelPath] ?? {};
+    const conflictResolutionEntries: Array<[string, McpServerConflictAction]> =
+      [];
+    const otherOwners = options.otherMcpServerOwners?.[repoRelPath];
+
+    if (otherOwners) {
+      for (const serverName of Object.keys(renderedServers)) {
+        if (Object.hasOwn(otherOwners, serverName)) {
+          throw new Error(
+            `MCP server "${serverName}" is declared by both ${otherOwners[serverName]} and ${options.bundleName ?? "this bundle"} in ${repoRelPath}.\nSkul will not let one bundle replace another's server: rename or remove one of those entries.`,
+          );
+        }
+      }
+    }
+
+    if (options.resolveMcpServerConflict) {
+      const collisions = findMcpServerCollisions({
+        toolName,
+        renderedServers,
+        ...(existingContent !== null ? { existingContent } : {}),
+        ownedServerNames,
+        configPath: repoRelPath,
+      });
+
+      for (const serverName of collisions) {
+        const resolution = await options.resolveMcpServerConflict({
+          serverName,
+          configPath: repoRelPath,
+        });
+        conflictResolutionEntries.push([serverName, resolution.action]);
+      }
+    }
+
+    const merged = mergeRenderedMcpServers({
+      toolName,
+      renderedServers,
       ...(existingContent !== null ? { existingContent } : {}),
-      ownedServerNames: options.existingMcpServers?.[repoRelPath] ?? [],
+      ownedServerNames,
+      ...(conflictResolutionEntries.length > 0
+        ? { conflictResolutions: Object.fromEntries(conflictResolutionEntries) }
+        : {}),
       configPath: repoRelPath,
     });
+
+    if (merged.serverNames.length === 0 && existingContent !== null) {
+      claimedPaths.add(repoRelPath);
+      continue;
+    }
+
+    const displacedServers = new Map<string, McpDisplacedServer>();
+
+    for (const [serverName, displaced] of Object.entries(
+      merged.displacedServers,
+    )) {
+      displacedServers.set(serverName, displaced);
+    }
+
+    for (const serverName of merged.serverNames) {
+      if (Object.hasOwn(existingDisplacedServers, serverName)) {
+        displacedServers.set(serverName, existingDisplacedServers[serverName]);
+      }
+    }
+
+    const finalDisplacedServers = Object.fromEntries(displacedServers);
 
     claimedPaths.add(repoRelPath);
     plans.set(toolName, {
       repoRelPath,
       content: merged.content,
       serverNames: merged.serverNames,
+      displacedServers: finalDisplacedServers,
       created: existingContent === null,
     });
   }
 
   return plans;
+}
+
+/**
+ * Resolves every MCP prompt before a refresh removes the bundle's old files,
+ * returning a resolver that replays those choices during materialization.
+ */
+export async function prepareMcpServerConflictResolver(options: {
+  scope: BundleMaterializationScope;
+  bundleName?: string;
+  libraryDir?: string;
+  existingMcpServers?: Record<string, string[]>;
+  existingMcpDisplacedServers?: Record<string, McpDisplacedServers>;
+  otherMcpServerOwners?: Record<string, Record<string, string>>;
+  resolveMcpServerConflict: PromptClient["resolveMcpServerConflict"];
+  deferredWriteTargets?: Set<string>;
+  assertSafeWriteTarget?: (repoRelativePath: string) => void;
+}): Promise<PromptClient["resolveMcpServerConflict"]> {
+  if (!isMcpItemSelected(options.scope.itemSelectors)) {
+    return options.resolveMcpServerConflict;
+  }
+
+  const decisions = new Map<string, McpServerConflictResolution>();
+  const cachedResolver: PromptClient["resolveMcpServerConflict"] = async (
+    conflict,
+  ) => {
+    const key = `${conflict.configPath}\u0000${conflict.serverName}`;
+    const existing = decisions.get(key);
+
+    if (existing) {
+      return existing;
+    }
+
+    const resolution = await options.resolveMcpServerConflict(conflict);
+    decisions.set(key, resolution);
+    return resolution;
+  };
+  const pathLayout =
+    options.scope.pathLayout ?? PROJECT_TOOL_MATERIALIZATION_LAYOUT;
+  const toolEntries = selectedMaterializationToolEntries(options.scope);
+
+  await planMcpTargetWrites({
+    bundleDir: options.scope.bundleDir,
+    repoRoot: options.scope.repoRoot,
+    mcpSources: mcpSourcesFromToolEntries(toolEntries),
+    pathLayout,
+    ...(options.bundleName ? { bundleName: options.bundleName } : {}),
+    ...(options.libraryDir ? { libraryDir: options.libraryDir } : {}),
+    ...(options.existingMcpServers
+      ? { existingMcpServers: options.existingMcpServers }
+      : {}),
+    ...(options.existingMcpDisplacedServers
+      ? { existingMcpDisplacedServers: options.existingMcpDisplacedServers }
+      : {}),
+    ...(options.otherMcpServerOwners
+      ? { otherMcpServerOwners: options.otherMcpServerOwners }
+      : {}),
+    resolveMcpServerConflict: cachedResolver,
+    ...(options.deferredWriteTargets
+      ? { deferredWriteTargets: options.deferredWriteTargets }
+      : {}),
+    ...(options.assertSafeWriteTarget
+      ? { assertSafeWriteTarget: options.assertSafeWriteTarget }
+      : {}),
+  });
+
+  return cachedResolver;
 }
 
 /** ZCode ignores generic servers once its native config contains any server. */
@@ -1036,7 +1211,8 @@ async function foldMcpWriteIntoToolPlan(options: {
   claimedWriteTargets: Map<string, PlannedFileWrite>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
 }): Promise<void> {
-  const { repoRelPath, content, serverNames, created } = options.plannedWrite;
+  const { repoRelPath, content, serverNames, displacedServers, created } =
+    options.plannedWrite;
 
   await planTranslatedFile({
     repoRelPath,
@@ -1065,6 +1241,9 @@ async function foldMcpWriteIntoToolPlan(options: {
   }
 
   options.toolPlan.mcpServers[repoRelPath] = serverNames;
+  if (Object.keys(displacedServers).length > 0) {
+    options.toolPlan.mcpDisplacedServers[repoRelPath] = displacedServers;
+  }
 }
 
 async function planNativeTarget(options: {
