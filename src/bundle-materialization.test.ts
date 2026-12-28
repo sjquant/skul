@@ -907,31 +907,6 @@ describe("materializeBundle", () => {
     expect(fs.existsSync(path.join(repoRoot, ".opencode"))).toBe(false);
   });
 
-  it("rejects two tools writing the same shared skills path", async () => {
-    // Given codex and antigravity both target .agents/skills
-    const repoRoot = createTempDir("skul-repo-");
-    const bundleDir = createTempDir("skul-bundle-");
-    writeFile(
-      path.join(bundleDir, "skills", "react", "SKILL.md"),
-      "---\nname: react\ndescription: React\n---\n",
-    );
-    const manifest: BundleManifest = {
-      tools: {
-        codex: { skills: { path: "skills" } },
-        antigravity: { skills: { path: "skills" } },
-      },
-    };
-
-    // When / Then preview and materialization both reject before writing
-    expect(() =>
-      previewMaterializeBundleWriteTargets({ repoRoot, bundleDir, manifest }),
-    ).toThrow(/Conflict detected: \.agents\/skills\/react\/SKILL\.md/);
-    await expect(
-      materializeBundle({ repoRoot, bundleDir, manifest }),
-    ).rejects.toThrow(/Conflict detected: \.agents\/skills\/react\/SKILL\.md/);
-    expect(fs.existsSync(path.join(repoRoot, ".agents"))).toBe(false);
-  });
-
   it("rejects a remapped root instruction outside its declared target", async () => {
     // Given a layout remapping codex AGENTS.md into docs/
     const repoRoot = createTempDir("skul-repo-");

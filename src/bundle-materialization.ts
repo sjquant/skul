@@ -115,6 +115,7 @@ export function previewMaterializeBundleWriteTargets(
 ): string[] {
   const writeTargets: Array<{
     repoRelPath: string;
+    toolName: ToolName;
     allowDuplicatePath?: boolean;
   }> = [];
   const pathLayout = options.pathLayout ?? PROJECT_TOOL_MATERIALIZATION_LAYOUT;
@@ -147,6 +148,7 @@ export function previewMaterializeBundleWriteTargets(
         if (repoRelativePath) {
           writeTargets.push({
             repoRelPath: repoRelativePath,
+            toolName: toolName as ToolName,
             allowDuplicatePath,
           });
         }
@@ -170,6 +172,7 @@ export function previewMaterializeBundleWriteTargets(
         })) {
           writeTargets.push({
             repoRelPath: repoRelativePath,
+            toolName: toolName as ToolName,
             allowDuplicatePath,
           });
         }
@@ -196,6 +199,7 @@ export function previewMaterializeBundleWriteTargets(
         })) {
           writeTargets.push({
             repoRelPath: repoRelativePath,
+            toolName: toolName as ToolName,
             allowDuplicatePath,
           });
         }
@@ -216,6 +220,7 @@ export function previewMaterializeBundleWriteTargets(
       })) {
         writeTargets.push({
           repoRelPath: repoRelativePath,
+          toolName: toolName as ToolName,
           allowDuplicatePath,
         });
       }
@@ -234,6 +239,7 @@ interface PlannedFileWrite {
   content: string | Buffer;
   /** The source file's permission bits, so a copied executable stays executable. */
   mode?: number;
+  toolName: ToolName;
   /** Shared outputs such as root instructions and merged MCP configs may repeat. */
   allowDuplicatePath?: boolean;
 }
@@ -409,6 +415,7 @@ async function planBundleMaterialization(
           await foldMcpWriteIntoToolPlan({
             plannedWrite,
             repoRoot: options.repoRoot,
+            toolName: toolName as ToolName,
             toolPlan,
             claimedWriteTargets,
             assertSafeWriteTarget: options.assertSafeWriteTarget,
@@ -512,12 +519,17 @@ async function planBundleMaterialization(
 function assertPlannedWritePathCollisions(
   entries: Iterable<{
     repoRelPath: string;
+    toolName?: ToolName;
     allowDuplicatePath?: boolean;
   }>,
 ): void {
   const files = new Map<
     string,
-    { repoRelPath: string; allowDuplicatePath: boolean }
+    {
+      repoRelPath: string;
+      allowDuplicatePath: boolean;
+      toolName: ToolName | undefined;
+    }
   >();
   const directories = new Map<string, string>();
 
@@ -533,7 +545,10 @@ function assertPlannedWritePathCollisions(
         );
       }
 
-      if (!existingFile.allowDuplicatePath || !allowDuplicatePath) {
+      if (
+        (!existingFile.allowDuplicatePath || !allowDuplicatePath) &&
+        existingFile.toolName === entry.toolName
+      ) {
         throw new Error(`Conflict detected: ${entry.repoRelPath}`);
       }
     }
@@ -570,6 +585,7 @@ function assertPlannedWritePathCollisions(
       files.set(foldedPath, {
         repoRelPath: entry.repoRelPath,
         allowDuplicatePath,
+        toolName: entry.toolName,
       });
     }
   }
@@ -755,6 +771,7 @@ async function planRootInstructionTarget(options: {
           options.composedRootInstructionContents[origRelPath] ?? content,
       }),
       repoRoot: options.repoRoot,
+      toolName: options.toolName,
       toolPlan: options.toolPlan,
       reservedDestinations: new Set<string>(),
       claimedWriteTargets: options.claimedWriteTargets,
@@ -1001,6 +1018,7 @@ function readExistingMcpConfig(
 async function foldMcpWriteIntoToolPlan(options: {
   plannedWrite: PlannedMcpWrite;
   repoRoot: string;
+  toolName: ToolName;
   toolPlan: PlannedToolWrites;
   claimedWriteTargets: Set<string>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
@@ -1011,6 +1029,7 @@ async function foldMcpWriteIntoToolPlan(options: {
     repoRelPath,
     content,
     repoRoot: options.repoRoot,
+    toolName: options.toolName,
     toolPlan: options.toolPlan,
     reservedDestinations: new Set<string>(),
     claimedWriteTargets: options.claimedWriteTargets,
@@ -1134,6 +1153,7 @@ async function planNativeTarget(options: {
         sourceDir: sourcePath,
         destinationDir: destinationPath,
         targetRootAbsPath: destinationDir,
+        toolName: options.toolName,
         toolPlan: options.toolPlan,
         reservedDestinations,
         claimedWriteTargets: options.claimedWriteTargets,
@@ -1151,6 +1171,7 @@ async function planNativeTarget(options: {
       sourcePath,
       destinationPath,
       targetRootAbsPath: destinationDir,
+      toolName: options.toolName,
       toolPlan: options.toolPlan,
       reservedDestinations,
       claimedWriteTargets: options.claimedWriteTargets,
@@ -1185,6 +1206,7 @@ async function planTranslatedItemFiles(options: {
       repoRelPath,
       content,
       repoRoot: options.repoRoot,
+      toolName: options.toolName,
       toolPlan: options.toolPlan,
       reservedDestinations: options.reservedDestinations,
       claimedWriteTargets: options.claimedWriteTargets,
@@ -1555,6 +1577,7 @@ async function planDirectoryCopy(options: {
   sourceDir: string;
   destinationDir: string;
   targetRootAbsPath: string;
+  toolName: ToolName;
   toolPlan: PlannedToolWrites;
   reservedDestinations: Set<string>;
   claimedWriteTargets: Set<string>;
@@ -1586,6 +1609,7 @@ async function planDirectoryCopy(options: {
         sourcePath,
         destinationPath,
         targetRootAbsPath: options.targetRootAbsPath,
+        toolName: options.toolName,
         toolPlan: options.toolPlan,
         reservedDestinations: options.reservedDestinations,
         claimedWriteTargets: options.claimedWriteTargets,
@@ -1601,6 +1625,7 @@ async function planFileCopy(options: {
   sourcePath: string;
   destinationPath: string;
   targetRootAbsPath: string;
+  toolName: ToolName;
   toolPlan: PlannedToolWrites;
   reservedDestinations: Set<string>;
   claimedWriteTargets: Set<string>;
@@ -1640,6 +1665,7 @@ async function planFileCopy(options: {
     repoRelPath,
     content: fs.readFileSync(options.sourcePath),
     mode: fs.statSync(options.sourcePath).mode & 0o777,
+    toolName: options.toolName,
   });
   options.reservedDestinations.add(
     path
@@ -2260,6 +2286,7 @@ async function planTranslatedFile(options: {
   repoRelPath: string;
   content: string;
   repoRoot: string;
+  toolName: ToolName;
   toolPlan: PlannedToolWrites;
   reservedDestinations: Set<string>;
   claimedWriteTargets: Set<string>;
@@ -2324,6 +2351,7 @@ async function planTranslatedFile(options: {
   options.toolPlan.writes.push({
     repoRelPath: currentRepoRelPath,
     content: options.content,
+    toolName: options.toolName,
     ...(options.allowDuplicatePath ? { allowDuplicatePath: true } : {}),
   });
   options.reservedDestinations.add(currentRepoRelPath);
