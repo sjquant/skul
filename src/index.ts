@@ -6808,7 +6808,7 @@ async function planTrackedShadows(options: {
   // Runs once both kinds of target are known: another bundle may already own
   // the path as a plain materialized file, which the shadow would overwrite.
   assertTrackedShadowConflicts({
-    targetPaths: deferredTargetPaths,
+    targetPaths: trackedTargetPaths,
     bundleName: options.bundleName,
     materializedBundles: options.materializedBundles,
   });
@@ -7152,9 +7152,15 @@ function assertTrackedShadowConflicts(options: {
         continue;
       }
 
-      const ownsPath = Object.values(bundleState.tools).some((toolState) =>
-        toolState.files.includes(targetPath),
-      );
+      const ownsPath =
+        Object.values(bundleState.tools).some(
+          (toolState) =>
+            toolState.files.includes(targetPath) ||
+            Object.hasOwn(toolState.mcp_servers ?? {}, targetPath),
+        ) ||
+        (bundleState.pending_mcp_cleanup ?? []).some(
+          (ownership) => ownership.path === targetPath,
+        );
 
       if (ownsPath) {
         throw new Error(

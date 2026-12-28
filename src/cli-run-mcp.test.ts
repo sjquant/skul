@@ -1759,6 +1759,115 @@ describe("skul add with an Agent Plugins mcp.json", () => {
     expect(runGit(cwd, ["status", "--porcelain"]).trim()).toBe("");
   });
 
+  it("refuses a tracked overlay over another bundle's materialized MCP config", async () => {
+    // Given bundle a materialized an untracked config that was later committed
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    const configPath = path.join(cwd, ".mcp.json");
+    fs.writeFileSync(
+      configPath,
+      `${JSON.stringify(
+        { mcpServers: { mine: { command: "m" } } },
+        null,
+        2,
+      )}\n`,
+    );
+    writeMcpBundle(homeDir);
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    runGit(cwd, ["add", "-f", ".mcp.json"]);
+    runGit(cwd, ["commit", "-m", "commit materialized config"]);
+    writeBundleFile(
+      homeDir,
+      SOURCE,
+      "other",
+      "mcp.json",
+      JSON.stringify({
+        mcpServers: { docs: { type: "stdio", command: "other" } },
+      }),
+    );
+
+    // When another bundle attempts to shadow the same committed file
+    await expect(
+      run(["add", SOURCE, "other", "--agent", "claude-code", "-y"], {
+        homeDir,
+        cwd,
+        prompts: createPromptClientStub(),
+      }),
+    ).rejects.toThrowError(
+      /Cannot shadow the tracked file \.mcp\.json for other because it is already managed by mcp-bundle/,
+    );
+
+    // Then the original materialized server remains intact
+    expect(readMcpServers(configPath).docs).toMatchObject({
+      command: "docs-server",
+    });
+  });
+
+  it("installs a tracked MCP bundle's other items when all servers are kept", async () => {
+    // Given bundle a materialized and committed the shared MCP config
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir);
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    runGit(cwd, ["add", "-f", ".mcp.json"]);
+    runGit(cwd, ["commit", "-m", "commit materialized config"]);
+    writeManifest(homeDir, SOURCE, "other", {
+      name: "other",
+      tools: {
+        "claude-code": {
+          skills: { path: ".claude/skills" },
+          mcp: { path: "mcp.json" },
+        },
+      },
+    });
+    writeBundleFile(
+      homeDir,
+      SOURCE,
+      "other",
+      "mcp.json",
+      JSON.stringify({
+        mcpServers: { docs: { type: "stdio", command: "other" } },
+      }),
+    );
+    writeBundleFile(
+      homeDir,
+      SOURCE,
+      "other",
+      ".claude/skills/guide/SKILL.md",
+      "# guide\n",
+    );
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "keep-existing" as const,
+    }));
+
+    // When the second bundle keeps the existing server
+    await run(["add", SOURCE, "other", "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the file is untouched and the skill is installed
+    expect(resolveMcpServerConflict).toHaveBeenCalledWith({
+      serverName: "docs",
+      configPath: ".mcp.json",
+    });
+    expect(readMcpServers(path.join(cwd, ".mcp.json")).docs).toMatchObject({
+      command: "docs-server",
+    });
+    expect(fs.existsSync(path.join(cwd, ".claude/skills/guide/SKILL.md"))).toBe(
+      true,
+    );
+  });
+
   it("reports a resolved tracked Codex collision as active", async () => {
     // Given a committed Codex config declaring the bundle's server
     const homeDir = createHomeDir();

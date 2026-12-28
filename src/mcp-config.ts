@@ -843,7 +843,10 @@ function splitTomlBlock(content: string): {
   return {
     before: content.slice(0, beginIndex).replace(/\s+$/, ""),
     blockBody: content.slice(beginIndex + TOML_BLOCK_BEGIN.length, endIndex),
-    after: content.slice(endIndex + TOML_BLOCK_END.length).replace(/^\s+/, ""),
+    after: content
+      .slice(endIndex + TOML_BLOCK_END.length)
+      .replace(/^\s+/, "")
+      .replace(/\s+$/, ""),
   };
 }
 
@@ -1004,6 +1007,19 @@ function collectTomlServerDeclarations(
       if (trimmedLine.startsWith("[[")) {
         inRoot = false;
         currentTable = null;
+        const commented = stripTomlComment(line).trim();
+
+        if (commented.endsWith("]]")) {
+          const segments = parseTomlKeyPath(commented.slice(2, -2));
+
+          if (segments) {
+            if (segments.length >= 2 && segments[0] === tablePrefix) {
+              names.add(segments[1]);
+            } else if (segments.length === 1 && segments[0] === tablePrefix) {
+              opaque = true;
+            }
+          }
+        }
         continue;
       }
 
@@ -1042,6 +1058,41 @@ function collectTomlServerDeclarations(
   }
 
   return { names, opaque };
+}
+
+function parseTomlKeyPath(source: string): string[] | null {
+  const trimmed = stripTomlComment(source).trim();
+
+  if (trimmed === "") {
+    return null;
+  }
+
+  const reader: TomlReader = { source: trimmed, index: 0 };
+  const segments: string[] = [];
+
+  for (;;) {
+    skipTomlWhitespace(reader);
+    const key = readTomlKey(reader);
+
+    if (key === null) {
+      return null;
+    }
+
+    segments.push(key);
+    skipTomlWhitespace(reader);
+
+    const next = reader.source[reader.index];
+
+    if (next === undefined) {
+      return segments;
+    }
+
+    if (next !== ".") {
+      return null;
+    }
+
+    reader.index += 1;
+  }
 }
 
 function parseTomlDottedKeySegments(line: string): string[] | null {

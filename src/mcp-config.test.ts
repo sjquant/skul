@@ -780,6 +780,34 @@ describe("server name collisions", () => {
     // Then the user's original declaration and layout are restored
     expect(restored.content).toBe(existingContent);
   });
+
+  it("restores a displaced TOML server below the managed block byte-for-byte", () => {
+    // Given a managed block followed by a user server table
+    const existingContent =
+      '# >>> SKUL:MCP BEGIN — managed by skul, do not edit\n[mcp_servers.other]\ncommand = "o"\n# <<< SKUL:MCP END\n\n[mcp_servers.docs] # user\ncommand = "u"\n';
+    const servers = parseMcpConfig({
+      mcpServers: { docs: { type: "stdio", command: "bundle" } },
+    });
+
+    // When the bundle takes over docs and is later removed
+    const merged = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "use-bundle" },
+    });
+    expect(merged.content).not.toContain('command = "u"');
+    const restored = subtractMcpConfigServers({
+      toolName: "codex",
+      existingContent: merged.content,
+      serverNames: merged.serverNames,
+      displacedServers: merged.displacedServers,
+    });
+
+    // Then the exact original bytes return
+    expect(restored.content).toBe(existingContent);
+  });
 });
 
 describe("Codex TOML editing", () => {
@@ -1004,6 +1032,7 @@ describe("TOML table headers", () => {
   it.each([
     '[mcp_servers]\ndocs = { command = "user-own" }\n',
     'mcp_servers.docs.command = "user-own"\n',
+    '[[mcp_servers.docs]]\ncommand = "user-own"\n',
   ])("refuses an inline or dotted server declaration %j", (existing) => {
     // Given a valid TOML config declaring "docs" without a server table
     // When a bundle would add "docs" / Then the collision is refused
@@ -1013,6 +1042,7 @@ describe("TOML table headers", () => {
   it.each([
     '[mcp_servers]\ndocs = { command = "user-own" }\n',
     'mcp_servers.docs.command = "user-own"\n',
+    '[[mcp_servers.docs]]\ncommand = "user-own"\n',
   ])("refuses to replace an unsupported server shape %j", (existing) => {
     // Given a valid TOML config declaring "docs" in an unsupported shape
     // When the user chooses the bundle's server / Then Skul fails closed
