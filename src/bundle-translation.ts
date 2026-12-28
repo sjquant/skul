@@ -716,6 +716,11 @@ function safePathSegment(name: string): string {
     : sanitized;
 }
 
+/** Returns true when a path segment needs no filesystem-safe normalization. */
+export function isSafePathSegment(segment: string): boolean {
+  return safePathSegment(segment) === segment;
+}
+
 function skillFilePath(
   tool: Exclude<SkillTool, "codex">,
   name: string,

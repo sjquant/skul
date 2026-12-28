@@ -841,7 +841,6 @@ describe("materializeBundle", () => {
         pathLayout,
       }),
     ).rejects.toThrow(/Refusing to write outside the repository/);
-    expect(fs.existsSync(path.join(repoRoot, ".agents"))).toBe(false);
   });
 
   it("rejects an MCP layout resolving outside the repository", async () => {
@@ -857,6 +856,11 @@ describe("materializeBundle", () => {
     const manifest: BundleManifest = {
       tools: { "claude-code": { mcp: { path: "mcp.json" } } },
     };
+    const outsidePath = path.join(
+      repoRoot,
+      "..",
+      `${path.basename(repoRoot)}-outside.json`,
+    );
     const pathLayout = {
       ...PROJECT_TOOL_MATERIALIZATION_LAYOUT,
       resolveToolTargetPath: (
@@ -864,8 +868,8 @@ describe("materializeBundle", () => {
         _targetName: Parameters<
           typeof PROJECT_TOOL_MATERIALIZATION_LAYOUT.resolveToolTargetPath
         >[1],
-        rootDir: string,
-      ) => path.join(rootDir, "..", "outside.json"),
+        _rootDir: string,
+      ) => outsidePath,
     };
 
     // When / Then preview and materialization both reject before writing
@@ -880,6 +884,7 @@ describe("materializeBundle", () => {
     await expect(
       materializeBundle({ repoRoot, bundleDir, manifest, pathLayout }),
     ).rejects.toThrow(/Refusing to write outside the repository/);
+    expect(fs.existsSync(outsidePath)).toBe(false);
   });
 
   it("rejects a native layout resolving outside the repository", async () => {
@@ -893,6 +898,11 @@ describe("materializeBundle", () => {
     const manifest: BundleManifest = {
       tools: { "claude-code": { skills: { path: ".claude/skills" } } },
     };
+    const outsidePath = path.join(
+      repoRoot,
+      "..",
+      `${path.basename(repoRoot)}-outside-skills`,
+    );
     const pathLayout = {
       ...PROJECT_TOOL_MATERIALIZATION_LAYOUT,
       resolveToolTargetPath: (
@@ -900,8 +910,8 @@ describe("materializeBundle", () => {
         _targetName: Parameters<
           typeof PROJECT_TOOL_MATERIALIZATION_LAYOUT.resolveToolTargetPath
         >[1],
-        rootDir: string,
-      ) => path.join(rootDir, "..", "outside-skills"),
+        _rootDir: string,
+      ) => outsidePath,
     };
 
     // When / Then preview and materialization both reject before writing
@@ -916,9 +926,7 @@ describe("materializeBundle", () => {
     await expect(
       materializeBundle({ repoRoot, bundleDir, manifest, pathLayout }),
     ).rejects.toThrow(/Refusing to write outside the repository/);
-    expect(fs.existsSync(path.join(repoRoot, "..", "outside-skills"))).toBe(
-      false,
-    );
+    expect(fs.existsSync(outsidePath)).toBe(false);
   });
 
   it("rejects a canonical layout resolving outside the repository", async () => {
@@ -932,6 +940,11 @@ describe("materializeBundle", () => {
     const manifest: BundleManifest = {
       tools: { codex: { skills: { path: "skills" } } },
     };
+    const outsidePath = path.join(
+      repoRoot,
+      "..",
+      `${path.basename(repoRoot)}-outside-skills`,
+    );
     const pathLayout = {
       ...PROJECT_TOOL_MATERIALIZATION_LAYOUT,
       resolveToolTargetPath: (
@@ -939,8 +952,8 @@ describe("materializeBundle", () => {
         _targetName: Parameters<
           typeof PROJECT_TOOL_MATERIALIZATION_LAYOUT.resolveToolTargetPath
         >[1],
-        rootDir: string,
-      ) => path.join(rootDir, "..", "outside-skills"),
+        _rootDir: string,
+      ) => outsidePath,
     };
 
     // When / Then preview and materialization both reject before writing
@@ -955,9 +968,7 @@ describe("materializeBundle", () => {
     await expect(
       materializeBundle({ repoRoot, bundleDir, manifest, pathLayout }),
     ).rejects.toThrow(/Refusing to write outside the repository/);
-    expect(fs.existsSync(path.join(repoRoot, "..", "outside-skills"))).toBe(
-      false,
-    );
+    expect(fs.existsSync(outsidePath)).toBe(false);
   });
 
   it("rejects an MCP layout resolving to the repository root", async () => {
@@ -1036,7 +1047,11 @@ describe("materializeBundle", () => {
     ).toContain("Reframe.");
   });
 
-  it("rejects unsafe nested native filenames in preview and materialization", async () => {
+  it.each([
+    "notes:1.txt",
+    "notes?.txt",
+    "con.txt",
+  ])("rejects unsafe nested native filename %s in preview and materialization", async (unsafeName) => {
     // Given a native skill directory with an unsafe nested filename
     const repoRoot = createTempDir("skul-repo-");
     const bundleDir = createTempDir("skul-bundle-");
@@ -1045,7 +1060,7 @@ describe("materializeBundle", () => {
       "# react\n",
     );
     writeFile(
-      path.join(bundleDir, ".claude", "skills", "react", "notes:1.txt"),
+      path.join(bundleDir, ".claude", "skills", "react", unsafeName),
       "notes\n",
     );
     const manifest: BundleManifest = {

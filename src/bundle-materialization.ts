@@ -9,6 +9,7 @@ import {
 } from "./bundle-items";
 import type { BundleManifest } from "./bundle-manifest";
 import {
+  isSafePathSegment,
   toTranslationToolName,
   translateAgent,
   translateCommand,
@@ -542,21 +543,15 @@ function deepestFirst(left: string, right: string): number {
   return depthDifference !== 0 ? depthDifference : left.localeCompare(right);
 }
 
-/** Rejects translated paths that are absolute or traverse above the repository. */
+/** Rejects absolute, traversing, or filesystem-unsafe repository write paths. */
 function assertRepoRelativeWritePath(repoRelPath: string): void {
   const segments = repoRelPath.split("/");
 
   if (
     path.posix.isAbsolute(repoRelPath) ||
     path.win32.isAbsolute(repoRelPath) ||
-    repoRelPath.includes(":") ||
     repoRelPath.includes("\0") ||
-    segments.some(
-      (segment) =>
-        segment === "" ||
-        segment.includes("\\") ||
-        segment !== segment.replace(/[. ]+$/g, ""),
-    )
+    segments.some((segment) => !isSafePathSegment(segment))
   ) {
     throw new Error(`Refusing to write outside the repository: ${repoRelPath}`);
   }
@@ -968,62 +963,18 @@ async function planNativeTarget(options: {
       throw new Error(`Bundle item has no source path: ${item.selector}`);
     }
 
-    const destinationPath = path.join(destinationDir, nativeRelativePath);
-    assertRepoRelativeWritePath(
-      repoRelPathOf(options.repoRoot, destinationPath),
-    );
-
-    if (item.kind === "directory") {
-      if (item.resolvedRef?.description !== undefined) {
-        const translated = translateCanonicalTargetItem({
-          item,
-          toolName: options.toolName,
-          targetName: options.targetName,
-        });
-        await planTranslatedItemFiles({
-          translated,
-          pathLayout: options.pathLayout,
-          toolName: options.toolName,
-          repoRoot: options.repoRoot,
-          toolPlan: options.toolPlan,
-          reservedDestinations,
-          claimedWriteTargets: options.claimedWriteTargets,
-          assertSafeWriteTarget: options.assertSafeWriteTarget,
-          resolveFileConflict: createTranslatedItemConflictResolver({
-            translated,
-            pathLayout: options.pathLayout,
-            toolName: options.toolName,
-            targetRoot,
-            fallback: nativeRelativePath,
-            resolveFileConflict: options.resolveFileConflict,
-          }),
-          targetRoot,
-        });
-        continue;
-      }
-
-      await planDirectoryCopy({
-        sourceDir: sourcePath,
-        destinationDir: destinationPath,
-        targetRootAbsPath: destinationDir,
-        toolPlan: options.toolPlan,
-        reservedDestinations,
-        claimedWriteTargets: options.claimedWriteTargets,
-        repoRoot: options.repoRoot,
-        assertSafeWriteTarget: options.assertSafeWriteTarget,
-        resolveFileConflict: createItemScopedConflictResolver({
-          itemRelativePath: nativeRelativePath,
-          resolveFileConflict: options.resolveFileConflict,
-        }),
-      });
-      continue;
-    }
-
     if (item.resolvedRef?.description !== undefined) {
       const translated = translateCanonicalTargetItem({
         item,
         toolName: options.toolName,
         targetName: options.targetName,
+      });
+      const translatedTargetRoot = resolveTranslatedTargetRoot({
+        translated,
+        pathLayout: options.pathLayout,
+        toolName: options.toolName,
+        targetName: options.targetName,
+        repoRoot: options.repoRoot,
       });
       await planTranslatedItemFiles({
         translated,
@@ -1038,11 +989,34 @@ async function planNativeTarget(options: {
           translated,
           pathLayout: options.pathLayout,
           toolName: options.toolName,
-          targetRoot,
+          targetRoot: translatedTargetRoot,
           fallback: nativeRelativePath,
           resolveFileConflict: options.resolveFileConflict,
         }),
-        targetRoot,
+        targetRoot: translatedTargetRoot,
+      });
+      continue;
+    }
+
+    const destinationPath = path.join(destinationDir, nativeRelativePath);
+    assertRepoRelativeWritePath(
+      repoRelPathOf(options.repoRoot, destinationPath),
+    );
+
+    if (item.kind === "directory") {
+      await planDirectoryCopy({
+        sourceDir: sourcePath,
+        destinationDir: destinationPath,
+        targetRootAbsPath: destinationDir,
+        toolPlan: options.toolPlan,
+        reservedDestinations,
+        claimedWriteTargets: options.claimedWriteTargets,
+        repoRoot: options.repoRoot,
+        assertSafeWriteTarget: options.assertSafeWriteTarget,
+        resolveFileConflict: createItemScopedConflictResolver({
+          itemRelativePath: nativeRelativePath,
+          resolveFileConflict: options.resolveFileConflict,
+        }),
       });
       continue;
     }
@@ -1202,6 +1176,13 @@ function previewNativeTargetWriteTargets(options: {
         item,
         toolName: options.toolName,
         targetName: options.targetName,
+      });
+      resolveTranslatedTargetRoot({
+        translated,
+        pathLayout: options.pathLayout,
+        toolName: options.toolName,
+        targetName: options.targetName,
+        repoRoot: options.repoRoot,
       });
 
       return Object.keys(translated).map((origRelPath) =>
@@ -1737,24 +1718,18 @@ async function planCanonicalTarget(options: {
           })
         : options.resolveFileConflict;
 
-    for (const [origRelPath, content] of Object.entries(translated)) {
-      const repoRelPath = remapTranslatedRepoRelPath(
-        options.pathLayout,
-        options.toolName,
-        origRelPath,
-      );
-      await planTranslatedFile({
-        repoRelPath,
-        content,
-        repoRoot: options.repoRoot,
-        toolPlan: options.toolPlan,
-        reservedDestinations,
-        claimedWriteTargets: options.claimedWriteTargets,
-        assertSafeWriteTarget: options.assertSafeWriteTarget,
-        resolveFileConflict: itemResolveFileConflict,
-        targetRoot,
-      });
-    }
+    await planTranslatedItemFiles({
+      translated,
+      pathLayout: options.pathLayout,
+      toolName: options.toolName,
+      repoRoot: options.repoRoot,
+      toolPlan: options.toolPlan,
+      reservedDestinations,
+      claimedWriteTargets: options.claimedWriteTargets,
+      assertSafeWriteTarget: options.assertSafeWriteTarget,
+      resolveFileConflict: itemResolveFileConflict,
+      targetRoot,
+    });
   }
 }
 
@@ -1765,7 +1740,22 @@ function resolveTranslatedTargetRoot(options: {
   targetName: ToolTargetName;
   repoRoot: string;
 }): string {
-  const declaredRoot = resolveDirectoryTargetRoot(options);
+  const candidateTargetNames: ToolTargetName[] =
+    options.targetName === "skills"
+      ? ["skills", "commands"]
+      : [options.targetName];
+  const roots = candidateTargetNames
+    .map((targetName) =>
+      resolveOptionalDirectoryTargetRoot({ ...options, targetName }),
+    )
+    .filter((root): root is string => root !== null);
+
+  if (roots.length === 0) {
+    throw new Error(
+      `Tool ${options.toolName} does not support ${options.targetName}`,
+    );
+  }
+
   const remappedPaths = Object.keys(options.translated).map((origRelPath) =>
     remapTranslatedRepoRelPath(
       options.pathLayout,
@@ -1774,26 +1764,11 @@ function resolveTranslatedTargetRoot(options: {
     ),
   );
 
-  if (
-    remappedPaths.some((filePath) => filePath.startsWith(`${declaredRoot}/`))
-  ) {
-    return declaredRoot;
-  }
-
-  if (
-    options.toolName === "opencode" &&
-    options.targetName === "skills" &&
-    Object.keys(options.translated).some((filePath) =>
-      filePath.startsWith(".opencode/commands/"),
-    )
-  ) {
-    return resolveDirectoryTargetRoot({
-      ...options,
-      targetName: "commands",
-    });
-  }
-
-  return declaredRoot;
+  return (
+    roots.find((root) =>
+      remappedPaths.some((filePath) => filePath.startsWith(`${root}/`)),
+    ) ?? roots[0]
+  );
 }
 
 function listCanonicalTargetItems(options: {
@@ -2022,10 +1997,16 @@ function previewCanonicalTargetWriteTargets(options: {
   resolvedBundleItemRefs?: ReadonlyMap<string, ResolvedBundleItemRef>;
 }): string[] {
   const writeTargets: string[] = [];
-  resolveDirectoryTargetRoot(options);
 
   for (const item of listCanonicalTargetItems(options)) {
     const translated = translateCanonicalTargetItem({ ...options, item });
+    resolveTranslatedTargetRoot({
+      translated,
+      pathLayout: options.pathLayout,
+      toolName: options.toolName,
+      targetName: options.targetName,
+      repoRoot: options.repoRoot,
+    });
     writeTargets.push(
       ...Object.keys(translated).map((repoRelPath) =>
         remapTranslatedRepoRelPath(
@@ -2063,6 +2044,23 @@ function resolveDirectoryTargetRoot(options: {
   targetName: ToolTargetName;
   repoRoot: string;
 }): string {
+  const root = resolveOptionalDirectoryTargetRoot(options);
+
+  if (root === null) {
+    throw new Error(
+      `Tool ${options.toolName} does not support ${options.targetName}`,
+    );
+  }
+
+  return root;
+}
+
+function resolveOptionalDirectoryTargetRoot(options: {
+  pathLayout: ToolMaterializationLayout;
+  toolName: ToolName;
+  targetName: ToolTargetName;
+  repoRoot: string;
+}): string | null {
   const targetPath = options.pathLayout.resolveToolTargetPath(
     options.toolName,
     options.targetName,
@@ -2070,9 +2068,7 @@ function resolveDirectoryTargetRoot(options: {
   );
 
   if (!targetPath) {
-    throw new Error(
-      `Tool ${options.toolName} does not support ${options.targetName}`,
-    );
+    return null;
   }
 
   const repoRelPath = repoRelPathOf(options.repoRoot, targetPath);
@@ -2098,14 +2094,11 @@ async function planTranslatedFile(options: {
   resolveFileConflict:
     | ((conflictPath: string) => Promise<FileConflictResolution>)
     | undefined;
-  targetRoot?: string;
+  targetRoot: string;
 }): Promise<void> {
   assertRepoRelativeWritePath(options.repoRelPath);
 
-  // Conflict resolution paths are expressed relative to the target root. Directory-based
-  // targets use the two-segment tool root (e.g. ".cursor/skills"); repo-root files use "".
-  const targetRoot =
-    options.targetRoot ?? options.repoRelPath.split("/").slice(0, 2).join("/");
+  const targetRoot = options.targetRoot;
   const targetRootAbsPath = repoAbsPath(options.repoRoot, targetRoot);
   const targetRootIsNew = !fs.existsSync(targetRootAbsPath);
 
