@@ -613,10 +613,13 @@ describe("translateSkill", () => {
   it.each([
     ["con", "_con"],
     ["con.txt", "_con.txt"],
+    ["NUL .txt", "_NUL .txt"],
+    ["COM1  .md", "_COM1  .md"],
+    ["NUL notes.txt", "NUL notes.txt"],
     ["COM1.md", "_COM1.md"],
     ["COM¹", "_COM¹"],
     ["LPT².txt", "_LPT².txt"],
-  ])("sanitizes reserved device name %s in skill directories", (name, expected) => {
+  ])("uses a Windows-safe skill directory for %s", (name, expected) => {
     // Given
     const files = {
       "SKILL.md": [
