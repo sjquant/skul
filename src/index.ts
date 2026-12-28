@@ -7587,36 +7587,29 @@ function flattenBundleState(
  * is not the one a removal wants; converting here keeps that difference out of
  * every caller that re-applies a bundle.
  */
-function ownedMcpServers(
-  bundleState?: MaterializedBundleState,
-): Record<string, string[]> {
+/** The MCP servers and displaced entries a bundle holds for a refresh. */
+function ownedMcpMaterialization(bundleState?: MaterializedBundleState): {
+  servers: Record<string, string[]>;
+  displaced: Record<string, McpDisplacedServers>;
+} {
   if (!bundleState) {
-    return {};
+    return { servers: {}, displaced: {} };
   }
 
-  return Object.fromEntries(
-    flattenBundleState(bundleState).mcp_servers.map((ownership) => [
-      ownership.path,
-      ownership.servers,
-    ]),
-  );
-}
+  const ownerships = flattenBundleState(bundleState).mcp_servers;
 
-/** The displaced entries a bundle still holds, fed back into a refresh. */
-function ownedMcpDisplacedServers(
-  bundleState?: MaterializedBundleState,
-): Record<string, McpDisplacedServers> {
-  if (!bundleState) {
-    return {};
-  }
-
-  return Object.fromEntries(
-    flattenBundleState(bundleState).mcp_servers.flatMap((ownership) =>
-      ownership.displaced_servers
-        ? [[ownership.path, ownership.displaced_servers] as const]
-        : [],
+  return {
+    servers: Object.fromEntries(
+      ownerships.map((ownership) => [ownership.path, ownership.servers]),
     ),
-  );
+    displaced: Object.fromEntries(
+      ownerships.flatMap((ownership) =>
+        ownership.displaced_servers
+          ? [[ownership.path, ownership.displaced_servers] as const]
+          : [],
+      ),
+    ),
+  };
 }
 
 /** Maps each MCP server path and name to the other bundle that owns it. */
@@ -7668,10 +7661,9 @@ async function prepareBundleMcpMaterialization(options: {
   otherMcpServerOwners: Record<string, Record<string, string>>;
   resolveMcpServerConflict: PromptClient["resolveMcpServerConflict"];
 }> {
-  const existingMcpServers = ownedMcpServers(options.existingBundleState);
-  const existingMcpDisplacedServers = ownedMcpDisplacedServers(
-    options.existingBundleState,
-  );
+  const ownedMcp = ownedMcpMaterialization(options.existingBundleState);
+  const existingMcpServers = ownedMcp.servers;
+  const existingMcpDisplacedServers = ownedMcp.displaced;
   const otherMcpServerOwners = collectOtherMcpServerOwners(
     options.bundles,
     options.bundleName,

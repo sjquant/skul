@@ -9,6 +9,7 @@ import {
 } from "./bundle-items";
 import type {
   McpServerConflict,
+  McpServerConflictAction,
   McpServerConflictResolution,
 } from "./mcp-config";
 import { parseNpmSourceSpec } from "./npm-source";
@@ -489,7 +490,7 @@ export function createPromptClientForSelections(
       conflict: McpServerConflict,
     ): Promise<McpServerConflictResolution> {
       const { isCancel, select } = await loadPrompts();
-      const action = await select<"keep-existing" | "use-bundle" | "cancel">({
+      const action = await select<McpServerConflictAction | "cancel">({
         message: `MCP server "${conflict.serverName}" is already declared in ${conflict.configPath}`,
         options: [
           {

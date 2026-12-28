@@ -365,40 +365,6 @@ export interface McpMergeResult {
   displacedServers: McpDisplacedServers;
 }
 
-/**
- * Merges a bundle's servers into a tool's MCP configuration document.
- *
- * Everything Skul does not own is carried through untouched — unrelated
- * servers, and unrelated top-level keys such as OpenCode's model and theme
- * settings, which share the file with the `mcp` block.
- */
-export function mergeMcpConfigDocument(options: {
-  toolName: ToolName;
-  servers: Record<string, McpServer>;
-  pluginPaths: McpPluginPaths;
-  existingContent?: string;
-  ownedServerNames?: string[];
-  conflictResolutions?: Record<string, McpServerConflictAction>;
-  configPath?: string;
-}): McpMergeResult {
-  return mergeRenderedMcpServers({
-    toolName: options.toolName,
-    renderedServers: renderMcpServers(options),
-    ...(options.existingContent !== undefined
-      ? { existingContent: options.existingContent }
-      : {}),
-    ...(options.ownedServerNames !== undefined
-      ? { ownedServerNames: options.ownedServerNames }
-      : {}),
-    ...(options.conflictResolutions !== undefined
-      ? { conflictResolutions: options.conflictResolutions }
-      : {}),
-    ...(options.configPath !== undefined
-      ? { configPath: options.configPath }
-      : {}),
-  });
-}
-
 /** Server entries in one tool's vocabulary, with plugin placeholders already expanded. */
 export type RenderedMcpServers = Record<string, Record<string, unknown>>;
 
@@ -645,7 +611,7 @@ function mergeTomlBlock(options: {
 }): McpMergeResult {
   let { before, blockBody, after } = splitTomlBlock(options.existingContent);
   const blockTables = parseTomlBlockTables(blockBody, options.tablePrefix);
-  const blockEntries: Array<[string, Record<string, unknown>]> = [];
+  const blockEntries: Array<[string, string]> = [];
   const displacedEntries: Array<[string, McpDisplacedServer]> = [];
   const serverNames: string[] = [];
 
@@ -657,12 +623,29 @@ function mergeTomlBlock(options: {
     }
 
     const owned = options.owned.has(serverName);
-    const hasOutsideTable =
-      declaresTomlTable(before, options.tablePrefix, serverName) ||
-      declaresTomlTable(after, options.tablePrefix, serverName);
+    const renderedTable = renderTomlTable(
+      options.tablePrefix,
+      serverName,
+      fields,
+    );
+    const replacedBefore = replaceTomlServerTable({
+      content: before,
+      tablePrefix: options.tablePrefix,
+      serverName,
+      replacement: renderedTable,
+    });
+    const replacedAfter = replacedBefore
+      ? null
+      : replaceTomlServerTable({
+          content: after,
+          tablePrefix: options.tablePrefix,
+          serverName,
+          replacement: renderedTable,
+        });
+    const replacedOutside = replacedBefore ?? replacedAfter;
 
-    if (hasOutsideTable) {
-      if (isMcpServerCollision(owned, hasOutsideTable)) {
+    if (replacedOutside) {
+      if (!owned) {
         const resolution = options.conflictResolutions?.[serverName];
 
         if (!resolution) {
@@ -674,45 +657,17 @@ function mergeTomlBlock(options: {
         if (resolution === "keep-existing") {
           continue;
         }
-      }
 
-      const renderedTable = renderTomlTable(
-        options.tablePrefix,
-        serverName,
-        fields,
-      );
-      const replacedBefore = replaceTomlServerTable({
-        content: before,
-        tablePrefix: options.tablePrefix,
-        serverName,
-        replacement: renderedTable,
-      });
+        displacedEntries.push([
+          serverName,
+          { format: "toml", content: replacedOutside.previous },
+        ]);
+      }
 
       if (replacedBefore) {
         before = replacedBefore.content;
-        displacedEntries.push([
-          serverName,
-          { format: "toml", content: replacedBefore.previous },
-        ]);
       } else {
-        const replacedAfter = replaceTomlServerTable({
-          content: after,
-          tablePrefix: options.tablePrefix,
-          serverName,
-          replacement: renderedTable,
-        });
-
-        if (!replacedAfter) {
-          throw new Error(
-            `MCP server "${serverName}" is already declared in ${options.label} outside Skul's managed block.`,
-          );
-        }
-
-        after = replacedAfter.content;
-        displacedEntries.push([
-          serverName,
-          { format: "toml", content: replacedAfter.previous },
-        ]);
+        after = replacedOutside.content;
       }
 
       delete blockTables[serverName];
@@ -739,7 +694,7 @@ function mergeTomlBlock(options: {
       ]);
     }
 
-    blockEntries.push([serverName, fields]);
+    blockEntries.push([serverName, renderedTable]);
     serverNames.push(serverName);
   }
 
@@ -755,12 +710,7 @@ function mergeTomlBlock(options: {
 
   const tables = {
     ...blockTables,
-    ...Object.fromEntries(
-      blockEntries.map(([serverName, fields]) => [
-        serverName,
-        renderTomlTable(options.tablePrefix, serverName, fields),
-      ]),
-    ),
+    ...Object.fromEntries(blockEntries),
   };
 
   return {
@@ -786,16 +736,16 @@ function subtractTomlBlock(options: {
   for (const serverName of options.serverNames) {
     const displaced = options.displacedServers?.[serverName];
 
+    if (displaced && displaced.format !== "toml") {
+      throw new Error(
+        `Stored displaced server "${serverName}" is not a TOML declaration`,
+      );
+    }
+
     if (Object.hasOwn(tables, serverName)) {
       delete tables[serverName];
 
       if (displaced) {
-        if (displaced.format !== "toml") {
-          throw new Error(
-            `Stored displaced server "${serverName}" is not a TOML declaration`,
-          );
-        }
-
         tables[serverName] = displaced.content;
       }
 
@@ -804,12 +754,6 @@ function subtractTomlBlock(options: {
 
     if (!displaced) {
       continue;
-    }
-
-    if (displaced.format !== "toml") {
-      throw new Error(
-        `Stored displaced server "${serverName}" is not a TOML declaration`,
-      );
     }
 
     const replacedBefore = replaceTomlServerTable({
@@ -898,15 +842,7 @@ function parseTomlBlockTables(
   return tables;
 }
 
-/**
- * Parses a TOML table header into its dotted key segments, or null when the
- * line is not one.
- *
- * TOML allows whitespace inside the brackets and around the dots, and lets each
- * segment be bare or quoted. Both the managed-block parser and the collision
- * check read headers through here so they cannot disagree about what
- * `[mcp_servers.docs]` means.
- */
+/** Drops a TOML comment while ignoring comment markers inside quoted strings. */
 function stripTomlComment(line: string): string {
   let quote: '"' | "'" | null = null;
   let escaped = false;
@@ -942,6 +878,15 @@ function stripTomlComment(line: string): string {
   return line;
 }
 
+/**
+ * Parses a TOML table header into its dotted key segments, or null when the
+ * line is not one.
+ *
+ * TOML allows whitespace inside the brackets and around the dots, and lets each
+ * segment be bare or quoted. Both the managed-block parser and the collision
+ * check read headers through here so they cannot disagree about what
+ * `[mcp_servers.docs]` means.
+ */
 function matchTomlTableHeader(line: string): string[] | null {
   const trimmed = stripTomlComment(line).trim();
 
@@ -1034,7 +979,16 @@ function findTomlServerTableRange(
     const atTopLevel = state.depth === 0 && state.multilineDelimiter === null;
 
     if (atTopLevel) {
-      const header = matchTomlTableHeader(line.trim());
+      const trimmedLine = line.trim();
+
+      if (trimmedLine.startsWith("[[")) {
+        if (start !== -1) {
+          break;
+        }
+        continue;
+      }
+
+      const header = matchTomlTableHeader(trimmedLine);
 
       if (header !== null) {
         const belongs =

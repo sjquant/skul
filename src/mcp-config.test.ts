@@ -3,9 +3,12 @@ import { describe, expect, it } from "vitest";
 import {
   extractMcpOverlay,
   globalMcpCapableToolNames,
-  mergeMcpConfigDocument,
+  type McpPluginPaths,
+  type McpServer,
+  type McpServerConflictAction,
   mergeRenderedMcpServers,
   parseMcpConfig,
+  renderMcpServers,
   subtractMcpConfigServers,
   supportsMcpConfig,
 } from "./mcp-config";
@@ -19,6 +22,33 @@ const PLUGIN_PATHS = {
   pluginRoot: "/library/github.com/acme/bundles/react",
   pluginData: "/data/github.com/acme/bundles/react",
 };
+
+function mergeMcpConfigDocument(options: {
+  toolName: ToolName;
+  servers: Record<string, McpServer>;
+  pluginPaths: McpPluginPaths;
+  existingContent?: string;
+  ownedServerNames?: string[];
+  conflictResolutions?: Record<string, McpServerConflictAction>;
+  configPath?: string;
+}) {
+  return mergeRenderedMcpServers({
+    toolName: options.toolName,
+    renderedServers: renderMcpServers(options),
+    ...(options.existingContent !== undefined
+      ? { existingContent: options.existingContent }
+      : {}),
+    ...(options.ownedServerNames !== undefined
+      ? { ownedServerNames: options.ownedServerNames }
+      : {}),
+    ...(options.conflictResolutions !== undefined
+      ? { conflictResolutions: options.conflictResolutions }
+      : {}),
+    ...(options.configPath !== undefined
+      ? { configPath: options.configPath }
+      : {}),
+  });
+}
 
 describe("parseMcpConfig", () => {
   it("reads a stdio server with its arguments, environment, and working directory", () => {
@@ -731,9 +761,9 @@ describe("server name collisions", () => {
   });
 
   it("records and restores a displaced TOML server in place", () => {
-    // Given a Codex config declaring "docs" with a multiline array before another table
+    // Given a Codex config declaring "docs" with a multiline array before other sections
     const existingContent =
-      '# keep me\n\n[mcp_servers.docs] # user docs\ncommand = "user-own"\nargs = [\n  ["nested"]\n]\n\n# other server\n[mcp_servers.other]\ncommand = "other"\n';
+      '# keep me\n\n[mcp_servers.docs] # user docs\ncommand = "user-own"\nargs = [\n  ["nested"]\n]\n\n[[some_array]]\nname = "keep"\n\n# other server\n[mcp_servers.other]\ncommand = "other"\n';
 
     // When the bundle takes over the server and is later removed
     const merged = mergeMcpConfigDocument({
