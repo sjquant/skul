@@ -1935,6 +1935,40 @@ describe("YAML frontmatter parser", () => {
     });
   });
 
+  it("parses CRLF frontmatter like LF frontmatter", () => {
+    // Given
+    const files = {
+      "SKILL.md": [
+        "---",
+        "name: my-skill",
+        "description: Handle the next queued task",
+        "---",
+        "",
+        "Body.",
+        "",
+      ].join("\r\n"),
+    };
+
+    // When
+    const translated = translateSkill({
+      sourceTool: "claude",
+      targetTool: "cursor",
+      files,
+    });
+
+    // Then
+    expect(translated).toEqual({
+      ".cursor/skills/my-skill/SKILL.md": [
+        "---",
+        "name: my-skill",
+        "description: Handle the next queued task",
+        "---",
+        "Body.",
+        "",
+      ].join("\n"),
+    });
+  });
+
   it("strips single quotes from scalar values", () => {
     // Given
     const files = {

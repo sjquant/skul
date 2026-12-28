@@ -489,18 +489,20 @@ function renderAgent(
 }
 
 function parseMarkdownDocument(source: string): MarkdownDocument {
-  if (!source.startsWith("---\n")) {
-    return { metadata: {}, body: source };
+  const normalizedSource = source.replace(/\r\n?/g, "\n");
+
+  if (!normalizedSource.startsWith("---\n")) {
+    return { metadata: {}, body: normalizedSource };
   }
 
-  const endMarkerIndex = source.indexOf("\n---\n", 4);
+  const endMarkerIndex = normalizedSource.indexOf("\n---\n", 4);
 
   if (endMarkerIndex === -1) {
     throw new Error("Document must contain a closing YAML frontmatter marker");
   }
 
-  const frontmatter = source.slice(4, endMarkerIndex);
-  const body = source.slice(endMarkerIndex + "\n---\n".length);
+  const frontmatter = normalizedSource.slice(4, endMarkerIndex);
+  const body = normalizedSource.slice(endMarkerIndex + "\n---\n".length);
   return {
     metadata: parseYamlMap(frontmatter),
     body: body.replace(/^\n/, ""),
