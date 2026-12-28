@@ -1209,6 +1209,62 @@ describe("skul add with an Agent Plugins mcp.json", () => {
     ).toBe(original);
   });
 
+  it("keeps an inline Codex server when the prompt only offers keep-existing", async () => {
+    // Given a Codex config declaring docs as an unsupported inline entry
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir, {
+      mcpServers: { docs: { type: "stdio", command: "docs-server" } },
+    });
+    const existing = '[mcp_servers]\ndocs = { command = "user-own" }\n';
+    fs.mkdirSync(path.join(cwd, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, ".codex", "config.toml"), existing);
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "keep-existing" as const,
+    }));
+
+    // When the bundle asks how to resolve the collision
+    await run(["add", SOURCE, BUNDLE, "--agent", "codex"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the prompt marks the declaration unreplaceable and the file survives
+    expect(resolveMcpServerConflict).toHaveBeenCalledWith({
+      serverName: "docs",
+      configPath: ".codex/config.toml",
+      canUseBundle: false,
+    });
+    expect(
+      fs.readFileSync(path.join(cwd, ".codex", "config.toml"), "utf8"),
+    ).toBe(existing);
+  });
+
+  it("refuses --yes for a Codex declaration that cannot be replaced", async () => {
+    // Given a Codex config declaring docs as an unsupported inline entry
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir, {
+      mcpServers: { docs: { type: "stdio", command: "docs-server" } },
+    });
+    const existing = '[mcp_servers]\ndocs = { command = "user-own" }\n';
+    fs.mkdirSync(path.join(cwd, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, ".codex", "config.toml"), existing);
+
+    // When the bundle is added with --yes / Then Skul fails closed
+    await expect(
+      run(["add", SOURCE, BUNDLE, "--agent", "codex", "-y"], {
+        homeDir,
+        cwd,
+        prompts: createPromptClientStub(),
+      }),
+    ).rejects.toThrow(/cannot safely replace/);
+    expect(
+      fs.readFileSync(path.join(cwd, ".codex", "config.toml"), "utf8"),
+    ).toBe(existing);
+  });
+
   it("keeps restoring a displaced Codex server after the bundle is reapplied", async () => {
     // Given a Codex bundle that took over a user's "docs" server
     const homeDir = createHomeDir();

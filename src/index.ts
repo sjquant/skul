@@ -537,7 +537,15 @@ function createYesPromptClient(
         }
       : {}),
     resolveFileConflict: async () => ({ action: "overwrite" }),
-    resolveMcpServerConflict: async () => ({ action: "use-bundle" }),
+    resolveMcpServerConflict: async (conflict) => {
+      if (conflict.canUseBundle === false) {
+        throw new Error(
+          `MCP server "${conflict.serverName}" is already declared in ${conflict.configPath} in a form Skul cannot safely replace.\nRerun interactively to keep the existing server, or remove that entry first.`,
+        );
+      }
+
+      return { action: "use-bundle" };
+    },
     confirmManagedFileRemoval: async () => true,
   };
 }

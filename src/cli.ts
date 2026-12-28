@@ -330,8 +330,12 @@ export function createHeadlessPromptClient(): PromptClient {
     async resolveMcpServerConflict(
       conflict: McpServerConflict,
     ): Promise<McpServerConflictResolution> {
+      const hint =
+        conflict.canUseBundle === false
+          ? "keep the existing server"
+          : "keep the existing server or use the bundle's";
       throw new Error(
-        `MCP server "${conflict.serverName}" is already declared in ${conflict.configPath} (headless mode)\nHint: run interactively to keep the existing server or use the bundle's`,
+        `MCP server "${conflict.serverName}" is already declared in ${conflict.configPath} (headless mode)\nHint: run interactively to ${hint}`,
       );
     },
     async confirmManagedFileRemoval(
@@ -498,11 +502,15 @@ export function createPromptClientForSelections(
             label: "Keep existing",
             hint: "leave the existing server untouched",
           },
-          {
-            value: "use-bundle",
-            label: "Use bundle's",
-            hint: "replace it; removing the bundle restores the existing server",
-          },
+          ...(conflict.canUseBundle === false
+            ? []
+            : [
+                {
+                  value: "use-bundle" as const,
+                  label: "Use bundle's",
+                  hint: "replace it; removing the bundle restores the existing server",
+                },
+              ]),
           { value: "cancel", label: "Cancel" },
         ],
       });

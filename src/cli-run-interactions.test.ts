@@ -265,6 +265,36 @@ describe("run", () => {
     );
   });
 
+  it("omits use-bundle when the existing MCP declaration cannot be replaced", async () => {
+    // Given an MCP conflict whose declaration Skul cannot safely replace
+    const select = vi.fn().mockResolvedValue("keep-existing");
+    const loadPrompts = vi.fn().mockResolvedValue({
+      isCancel: () => false,
+      select,
+    });
+    const { createPromptClientForSelections } = await import("./cli");
+
+    // When the user resolves the conflict
+    const resolution = await createPromptClientForSelections(
+      [],
+      loadPrompts,
+    ).resolveMcpServerConflict({
+      serverName: "docs",
+      configPath: ".codex/config.toml",
+      canUseBundle: false,
+    });
+
+    // Then only keep-existing and cancel are offered
+    expect(resolution).toEqual({ action: "keep-existing" });
+    const prompt = select.mock.calls[0]?.[0] as {
+      options: Array<{ value: string }>;
+    };
+    expect(prompt.options.map((option) => option.value)).toEqual([
+      "keep-existing",
+      "cancel",
+    ]);
+  });
+
   it("aborts when the MCP conflict prompt is cancelled", async () => {
     // Given a cancelled MCP conflict prompt
     const loadPrompts = vi.fn().mockResolvedValue({

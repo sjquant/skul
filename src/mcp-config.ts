@@ -356,6 +356,8 @@ export function assertMcpServerConflictOwner(options: {
 export interface McpServerConflict {
   serverName: string;
   configPath: string;
+  /** False when the existing TOML declaration cannot be safely replaced. */
+  canUseBundle?: boolean;
 }
 
 export interface McpServerConflictResolution {
@@ -523,14 +525,78 @@ export async function resolveMcpServerConflicts(options: {
       continue;
     }
 
+    const canUseBundle = canUseBundleForMcpConflict({
+      toolName: options.toolName,
+      existingContent: options.existingContent,
+      serverName,
+    });
     const resolution = await options.resolveMcpServerConflict({
       serverName,
       configPath: options.configPath,
+      ...(canUseBundle ? {} : { canUseBundle: false }),
     });
     resolvedEntries.push([serverName, resolution.action]);
   }
 
   return Object.fromEntries(resolvedEntries);
+}
+
+/** Whether the existing declaration can be replaced in place and restored. */
+function canUseBundleForMcpConflict(options: {
+  toolName: ToolName;
+  existingContent?: string;
+  serverName: string;
+}): boolean {
+  const dialect = requireDialect(options.toolName);
+
+  if (dialect.format === "json") {
+    return true;
+  }
+
+  const tablePrefix = dialect.serversKey;
+  const { before, blockBody, after } = splitTomlBlock(
+    options.existingContent ?? "",
+  );
+  const declarations = collectTomlServerDeclarations(
+    `${before}\n${after}`,
+    tablePrefix,
+  );
+
+  if (declarations.opaque) {
+    return false;
+  }
+
+  const replacedBefore = replaceTomlServerTable({
+    content: before,
+    tablePrefix,
+    serverName: options.serverName,
+    replacement: "",
+  });
+  const replacedAfter = replacedBefore
+    ? null
+    : replaceTomlServerTable({
+        content: after,
+        tablePrefix,
+        serverName: options.serverName,
+        replacement: "",
+      });
+
+  if (replacedBefore || replacedAfter) {
+    return !hasDisconnectedTomlServerSubtable(
+      `${before}\n${after}`,
+      tablePrefix,
+      options.serverName,
+    );
+  }
+
+  if (declarations.names.has(options.serverName)) {
+    return false;
+  }
+
+  return Object.hasOwn(
+    parseTomlBlockTables(blockBody, tablePrefix),
+    options.serverName,
+  );
 }
 
 function isMcpServerCollision(owned: boolean, present: boolean): boolean {
@@ -845,6 +911,26 @@ function subtractTomlBlock(options: {
     }
 
     if (!displaced) {
+      const removedBefore = removeTomlServerTable({
+        content: before,
+        tablePrefix: options.tablePrefix,
+        serverName,
+      });
+
+      if (removedBefore !== null) {
+        before = removedBefore;
+        continue;
+      }
+
+      const removedAfter = removeTomlServerTable({
+        content: after,
+        tablePrefix: options.tablePrefix,
+        serverName,
+      });
+
+      if (removedAfter !== null) {
+        after = removedAfter;
+      }
       continue;
     }
 
@@ -1203,7 +1289,11 @@ function findTomlServerTableRange(
           header[1] === serverName;
 
         if (start === -1) {
-          if (belongs) {
+          if (
+            header.length === 2 &&
+            header[0] === tablePrefix &&
+            header[1] === serverName
+          ) {
             start = index;
             lastContentLine = index;
           }
@@ -1255,9 +1345,10 @@ function hasDisconnectedTomlServerSubtable(
 
   const state: TomlScanState = { depth: 0, multilineDelimiter: null };
 
-  for (let index = firstRange.end; index < lines.length; index++) {
+  for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
     const atTopLevel = state.depth === 0 && state.multilineDelimiter === null;
+    const outsideRange = index < firstRange.start || index >= firstRange.end;
 
     if (atTopLevel) {
       const trimmedLine = line.trim();
@@ -1269,6 +1360,7 @@ function hasDisconnectedTomlServerSubtable(
           : null;
 
         if (
+          outsideRange &&
           segments &&
           segments.length >= 3 &&
           segments[0] === tablePrefix &&
@@ -1282,6 +1374,7 @@ function hasDisconnectedTomlServerSubtable(
       const header = matchTomlTableHeader(trimmedLine);
 
       if (
+        outsideRange &&
         header !== null &&
         header.length >= 2 &&
         header[0] === tablePrefix &&
@@ -1416,6 +1509,28 @@ function replaceTomlServerTable(options: {
   ].join("\n");
 
   return { content, previous };
+}
+
+function removeTomlServerTable(options: {
+  content: string;
+  tablePrefix: string;
+  serverName: string;
+}): string | null {
+  const lines = options.content.split("\n");
+  const range = findTomlServerTableRange(
+    lines,
+    options.tablePrefix,
+    options.serverName,
+  );
+
+  if (!range) {
+    return null;
+  }
+
+  const before = lines.slice(0, range.start).join("\n").replace(/\n+$/, "");
+  const after = lines.slice(range.end).join("\n").replace(/^\n+/, "");
+
+  return [before, after].filter((section) => section !== "").join("\n\n");
 }
 
 function renderTomlTable(

@@ -111,8 +111,8 @@ It **merges**, never owns, those files:
 
 - Your own servers, other bundles' servers, and unrelated settings are preserved.
 - `skul remove` subtracts only the names that bundle added, and deletes the file only if Skul created it and it's now empty.
-- A server name you already declare triggers a prompt: keep the existing server, use the bundle's entry, or cancel. Choosing the bundle's entry records the displaced server and restores it when the bundle is removed. `--yes` chooses the bundle's entry; headless mode refuses. A server owned by another bundle is refused.
-- Codex's `.codex/config.toml` is edited as a marked block at the end; a conflicting server table is replaced in place only when you choose the bundle's entry, and restored on removal.
+- A server name you already declare triggers a prompt: keep the existing server, use the bundle's entry, or cancel. Choosing the bundle's entry records the displaced server and restores it when the bundle is removed. `--yes` chooses the bundle's entry when it can be replaced; headless mode refuses. A server owned by another bundle is refused.
+- Codex's `.codex/config.toml` is edited as a marked block at the end; a conflicting server table is replaced in place only when you choose the bundle's entry, and restored on removal. Inline, dotted, and array declarations can only be kept.
 - If the target file is tracked by Git (`opencode.json` often is), it's shadowed like a root instruction. Only one bundle can shadow a given file.
 - Cline has no project MCP target; its servers are written only with `--global`.
 
