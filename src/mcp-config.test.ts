@@ -650,6 +650,114 @@ describe("server name collisions", () => {
     // Then its own entry is refreshed rather than refused
     expect(document.mcpServers.docs.command).toBe("docs");
   });
+
+  it("skips a colliding JSON server when the existing entry is kept", () => {
+    // Given a configuration declaring "docs" and a bundle declaring it too
+    const existingContent = JSON.stringify({
+      mcpServers: { docs: { command: "user-own" } },
+    });
+    const servers = parseMcpConfig({
+      mcpServers: {
+        docs: { type: "stdio", command: "bundle-docs" },
+        remote: { type: "streamable-http", url: "https://x/mcp" },
+      },
+    });
+
+    // When the collision is resolved by keeping the existing server
+    const merged = mergeMcpConfigDocument({
+      toolName: "claude-code",
+      servers,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "keep-existing" },
+    });
+
+    // Then only the non-colliding server is owned and written
+    expect(merged.serverNames).toEqual(["remote"]);
+    expect(merged.displacedServers).toEqual({});
+    expect(JSON.parse(merged.content).mcpServers.docs).toEqual({
+      command: "user-own",
+    });
+    expect(JSON.parse(merged.content).mcpServers.remote).toBeDefined();
+  });
+
+  it("records and restores a displaced JSON server", () => {
+    // Given a configuration declaring "docs" with the user's own values
+    const existingContent = `${JSON.stringify(
+      { mcpServers: { docs: { command: "user-own" } } },
+      null,
+      2,
+    )}\n`;
+
+    // When the bundle takes over the server and is later removed
+    const merged = mergeMcpConfigDocument({
+      toolName: "claude-code",
+      servers: docs,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "use-bundle" },
+    });
+    expect(merged.displacedServers).toEqual({
+      docs: { format: "json", value: { command: "user-own" } },
+    });
+    const restored = subtractMcpConfigServers({
+      toolName: "claude-code",
+      existingContent: merged.content,
+      serverNames: merged.serverNames,
+      displacedServers: merged.displacedServers,
+    });
+
+    // Then the user's original server is back
+    expect(restored.content).toBe(existingContent);
+  });
+
+  it("skips a colliding TOML server when the existing entry is kept", () => {
+    // Given a Codex config declaring "docs" outside Skul's managed block
+    const existingContent =
+      '[mcp_servers.docs] # user docs\ncommand = "user-own"\n';
+
+    // When the collision is resolved by keeping the existing server
+    const merged = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers: docs,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "keep-existing" },
+    });
+
+    // Then the config and ownership exclude the skipped server
+    expect(merged.content).toBe(existingContent);
+    expect(merged.serverNames).toEqual([]);
+  });
+
+  it("records and restores a displaced TOML server in place", () => {
+    // Given a Codex config declaring "docs" with a multiline array before another table
+    const existingContent =
+      '# keep me\n\n[mcp_servers.docs] # user docs\ncommand = "user-own"\nargs = [\n  ["nested"]\n]\n\n# other server\n[mcp_servers.other]\ncommand = "other"\n';
+
+    // When the bundle takes over the server and is later removed
+    const merged = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers: docs,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "use-bundle" },
+    });
+    expect(merged.content).not.toContain('command = "user-own"');
+    expect(merged.content).toContain(
+      '# other server\n[mcp_servers.other]\ncommand = "other"',
+    );
+    expect(merged.displacedServers).toHaveProperty("docs.format", "toml");
+    const restored = subtractMcpConfigServers({
+      toolName: "codex",
+      existingContent: merged.content,
+      serverNames: merged.serverNames,
+      displacedServers: merged.displacedServers,
+    });
+
+    // Then the user's original declaration and layout are restored
+    expect(restored.content).toBe(existingContent);
+  });
 });
 
 describe("Codex TOML editing", () => {
@@ -838,6 +946,7 @@ describe("TOML table headers", () => {
     ["a quoted name", '[mcp_servers."docs"]'],
     ["whitespace inside the brackets", "[ mcp_servers . docs ]"],
     ["a sub-table of the same server", "[mcp_servers.docs.env]"],
+    ["a header with a trailing comment", "[mcp_servers.docs] # user docs"],
   ])("refuses a duplicate declared with %s", (_label, header) => {
     // Given a config declaring the same server in one of TOML's spellings
     const existing = `${header}\ncommand = "user-own"\n`;

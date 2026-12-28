@@ -3062,6 +3062,7 @@ function createPromptStub(overrides: Partial<PromptClient> = {}): PromptClient {
     selectBundleItemChoices: async (_available, selected) => selected,
     selectAgents: async (agents) => agents,
     resolveFileConflict: async () => ({ action: "overwrite" }),
+    resolveMcpServerConflict: async () => ({ action: "use-bundle" }),
     resolveSymlinkConflict: async () => ({ action: "skip" }),
     confirmManagedFileRemoval: async () => true,
     ...overrides,

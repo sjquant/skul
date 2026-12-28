@@ -519,6 +519,123 @@ describe("translateSkill", () => {
     );
   });
 
+  it("uses a filesystem-safe directory for a namespaced skill name", () => {
+    // Given
+    const files = {
+      "SKILL.md": [
+        "---",
+        "name: ghosts:reframe",
+        "description: Reframe a request",
+        "---",
+        "",
+        "Body.",
+        "",
+      ].join("\n"),
+      "assets/context.md": "Additional context\n",
+    };
+
+    // When
+    const translated = translateSkill({
+      sourceTool: "claude",
+      targetTool: "claude",
+      files,
+    });
+
+    // Then
+    expect(translated).toEqual({
+      ".claude/skills/ghosts-reframe/SKILL.md": [
+        "---",
+        "name: ghosts:reframe",
+        "description: Reframe a request",
+        "---",
+        "Body.",
+        "",
+      ].join("\n"),
+      ".claude/skills/ghosts-reframe/assets/context.md": "Additional context\n",
+    });
+  });
+
+  it("keeps a manual-only OpenCode skill with path separators inside its command directory", () => {
+    // Given a skill name that tries to traverse out of the command directory
+    const files = {
+      "SKILL.md": [
+        "---",
+        "name: ../../../tmp/pwn",
+        "description: Reframe a request",
+        "disable-model-invocation: true",
+        "---",
+        "",
+        "Body.",
+        "",
+      ].join("\n"),
+    };
+
+    // When
+    const translated = translateSkill({
+      sourceTool: "claude",
+      targetTool: "opencode",
+      files,
+    });
+
+    // Then
+    expect(Object.keys(translated)).toEqual([
+      ".opencode/commands/..-..-..-tmp-pwn.md",
+    ]);
+  });
+
+  it("replaces filesystem-illegal characters in a skill directory", () => {
+    // Given
+    const files = {
+      "SKILL.md": [
+        "---",
+        "name: 'a<b>c:d/e\\f|g?h*i\"j'",
+        "description: Review a request",
+        "---",
+        "",
+        "Body.",
+        "",
+      ].join("\n"),
+    };
+
+    // When
+    const translated = translateSkill({
+      sourceTool: "claude",
+      targetTool: "claude",
+      files,
+    });
+
+    // Then
+    expect(Object.keys(translated)).toEqual([
+      ".claude/skills/a-b-c-d-e-f-g-h-i-j/SKILL.md",
+    ]);
+  });
+
+  it("sanitizes reserved device names in skill directories", () => {
+    // Given
+    const files = {
+      "SKILL.md": [
+        "---",
+        "name: con",
+        "description: Review a request",
+        "---",
+        "",
+        "Body.",
+        "",
+      ].join("\n"),
+    };
+
+    // When
+    const translated = translateSkill({
+      sourceTool: "claude",
+      targetTool: "codex",
+      files,
+    });
+
+    // Then
+    expect(Object.keys(translated)).toContain(".agents/skills/_con/SKILL.md");
+    expect(translated[".agents/skills/_con/SKILL.md"]).toContain("name: con");
+  });
+
   it("passes through extra files to the target skill directory", () => {
     // Given
     const files = {
@@ -1913,6 +2030,43 @@ describe("YAML frontmatter parser", () => {
         "Body.",
         "",
       ].join("\n"),
+    };
+
+    // When
+    const translated = translateSkill({
+      sourceTool: "claude",
+      targetTool: "cursor",
+      files,
+    });
+
+    // Then
+    expect(translated).toEqual({
+      ".cursor/skills/my-skill/SKILL.md": [
+        "---",
+        "name: my-skill",
+        "description: Handle the next queued task",
+        "---",
+        "Body.",
+        "",
+      ].join("\n"),
+    });
+  });
+
+  it.each([
+    ["CRLF", "\r\n"],
+    ["CR-only", "\r"],
+  ] as const)("parses %s frontmatter like LF frontmatter", (_label, lineEnding) => {
+    // Given
+    const files = {
+      "SKILL.md": [
+        "---",
+        "name: my-skill",
+        "description: Handle the next queued task",
+        "---",
+        "",
+        "Body.",
+        "",
+      ].join(lineEnding),
     };
 
     // When

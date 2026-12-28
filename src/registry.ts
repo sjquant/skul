@@ -6,7 +6,11 @@ import {
   normalizeBundleItemSelector,
 } from "./bundle-items";
 import { pathDepth } from "./fs-utils";
-import { parseRenderedMcpServers } from "./mcp-config";
+import {
+  type McpDisplacedServers,
+  parseMcpDisplacedServers,
+  parseRenderedMcpServers,
+} from "./mcp-config";
 import {
   listGlobalToolDefinitions,
   listToolDefinitions,
@@ -54,6 +58,8 @@ export interface MaterializedToolState {
    * outright, so removal subtracts these names instead of deleting the file.
    */
   mcp_servers?: Record<string, string[]>;
+  /** Original server entries Skul replaced, keyed by configuration file. */
+  mcp_displaced_servers?: Record<string, McpDisplacedServers>;
 }
 
 /**
@@ -68,6 +74,7 @@ export interface McpServerOwnership {
   tool: ToolName;
   path: string;
   servers: string[];
+  displaced_servers?: McpDisplacedServers;
 }
 
 export interface MaterializedBundleState {
@@ -566,11 +573,21 @@ function parsePendingMcpCleanup(
   label: string,
 ): McpServerOwnership {
   const ownership = expectRecord(input, label);
+  const displacedServers =
+    ownership.displaced_servers === undefined
+      ? undefined
+      : parseMcpDisplacedServers(
+          ownership.displaced_servers,
+          `${label}.displaced_servers`,
+        );
 
   return {
     tool: expectToolName(ownership.tool, `${label}.tool`),
     path: expectRelativePath(ownership.path, `${label}.path`),
     servers: expectServerNames(ownership.servers, `${label}.servers`),
+    ...(displacedServers !== undefined
+      ? { displaced_servers: displacedServers }
+      : {}),
   };
 }
 
@@ -610,6 +627,13 @@ function parseMaterializedToolState(
     toolState.mcp_servers === undefined
       ? undefined
       : parseMcpServerOwnership(toolState.mcp_servers, `${label}.mcp_servers`);
+  const mcpDisplacedServers =
+    toolState.mcp_displaced_servers === undefined
+      ? undefined
+      : parseMcpDisplacedServersByPath(
+          toolState.mcp_displaced_servers,
+          `${label}.mcp_displaced_servers`,
+        );
 
   return {
     files,
@@ -619,7 +643,24 @@ function parseMaterializedToolState(
     ...(directories === undefined ? {} : { directories }),
     ...(items === undefined ? {} : { items }),
     ...(mcpServers === undefined ? {} : { mcp_servers: mcpServers }),
+    ...(mcpDisplacedServers === undefined
+      ? {}
+      : { mcp_displaced_servers: mcpDisplacedServers }),
   };
+}
+
+function parseMcpDisplacedServersByPath(
+  input: unknown,
+  label: string,
+): Record<string, McpDisplacedServers> {
+  const record = expectRecord(input, label);
+
+  return Object.fromEntries(
+    Object.entries(record).map(([filePath, displacedServers]) => [
+      expectRelativePath(filePath, `${label} key`),
+      parseMcpDisplacedServers(displacedServers, `${label}.${filePath}`),
+    ]),
+  );
 }
 
 function parseMcpServerOwnership(
@@ -1022,6 +1063,13 @@ function cloneMaterializedBundleState(
           ...(toolState.mcp_servers !== undefined
             ? { mcp_servers: { ...toolState.mcp_servers } }
             : {}),
+          ...(toolState.mcp_displaced_servers !== undefined
+            ? {
+                mcp_displaced_servers: structuredClone(
+                  toolState.mcp_displaced_servers,
+                ),
+              }
+            : {}),
         },
       ]),
     ),
@@ -1030,6 +1078,13 @@ function cloneMaterializedBundleState(
           pending_mcp_cleanup: state.pending_mcp_cleanup.map((ownership) => ({
             ...ownership,
             servers: [...ownership.servers],
+            ...(ownership.displaced_servers !== undefined
+              ? {
+                  displaced_servers: structuredClone(
+                    ownership.displaced_servers,
+                  ),
+                }
+              : {}),
           })),
         }
       : {}),

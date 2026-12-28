@@ -234,6 +234,56 @@ describe("materializeBundle", () => {
     expect(result.createdMcpDirectories).toEqual([]);
   });
 
+  it("keeps the original displaced server when re-materializing an override in place", async () => {
+    // Given a bundle overriding a user's Codex server
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(repoRoot, ".codex", "config.toml"),
+      '[mcp_servers.docs]\ncommand = "user-own"\n',
+    );
+    writeFile(
+      path.join(bundleDir, "mcp.json"),
+      JSON.stringify({
+        mcpServers: { docs: { type: "stdio", command: "docs-v1" } },
+      }),
+    );
+    const manifest = {
+      tools: {
+        codex: { mcp: { path: "mcp.json" } },
+      },
+    };
+    const first = await materializeBundle({
+      repoRoot,
+      bundleDir,
+      manifest,
+      resolveMcpServerConflict: async () => ({ action: "use-bundle" }),
+    });
+
+    // When the bundle updates while the file still holds its prior table
+    writeFile(
+      path.join(bundleDir, "mcp.json"),
+      JSON.stringify({
+        mcpServers: { docs: { type: "stdio", command: "docs-v2" } },
+      }),
+    );
+    const second = await materializeBundle({
+      repoRoot,
+      bundleDir,
+      manifest,
+      existingMcpServers: first.byTool.codex!.mcpServers,
+      existingMcpDisplacedServers: first.byTool.codex!.mcpDisplacedServers,
+    });
+
+    // Then the displaced backup still holds the user's original server
+    expect(
+      second.byTool.codex!.mcpDisplacedServers[".codex/config.toml"].docs,
+    ).toEqual({
+      format: "toml",
+      content: '[mcp_servers.docs]\ncommand = "user-own"',
+    });
+  });
+
   it.each([
     ".claude/skills",
     "skills",

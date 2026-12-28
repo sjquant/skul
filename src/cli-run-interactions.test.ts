@@ -223,6 +223,64 @@ describe("run", () => {
     ).rejects.toThrowError(/file already exists \(headless mode\)/i);
   });
 
+  it("throws in headless mode when an MCP server conflict is encountered", async () => {
+    // Given
+    const { createHeadlessPromptClient } = await import("./cli");
+
+    // When / Then
+    await expect(
+      createHeadlessPromptClient().resolveMcpServerConflict({
+        serverName: "docs",
+        configPath: ".mcp.json",
+      }),
+    ).rejects.toThrowError(
+      /MCP server "docs" is already declared in \.mcp\.json \(headless mode\)/,
+    );
+  });
+
+  it.each([
+    ["keep-existing", { action: "keep-existing" }],
+    ["use-bundle", { action: "use-bundle" }],
+  ] as const)("returns the selected MCP conflict resolution: %s", async (choice, expected) => {
+    // Given an interactive choice for an MCP server collision
+    const select = vi.fn().mockResolvedValue(choice);
+    const loadPrompts = vi.fn().mockResolvedValue({
+      isCancel: () => false,
+      select,
+    });
+    const { createPromptClientForSelections } = await import("./cli");
+
+    // When the user resolves the conflict
+    const resolution = await createPromptClientForSelections(
+      [],
+      loadPrompts,
+    ).resolveMcpServerConflict({ serverName: "docs", configPath: ".mcp.json" });
+
+    // Then the selected action is returned and the conflict is named
+    expect(resolution).toEqual(expected);
+    expect(select).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining(".mcp.json"),
+      }),
+    );
+  });
+
+  it("aborts when the MCP conflict prompt is cancelled", async () => {
+    // Given a cancelled MCP conflict prompt
+    const loadPrompts = vi.fn().mockResolvedValue({
+      isCancel: (value: unknown) => value === "cancel",
+      select: async () => "cancel",
+    });
+    const { createPromptClientForSelections } = await import("./cli");
+
+    // When / Then cancellation aborts conflict resolution
+    await expect(
+      createPromptClientForSelections([], loadPrompts).resolveMcpServerConflict(
+        { serverName: "docs", configPath: ".mcp.json" },
+      ),
+    ).rejects.toThrow("MCP server conflict cancelled: docs");
+  });
+
   it.each([
     "skip",
     "replace",
