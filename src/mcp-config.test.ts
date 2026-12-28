@@ -1,11 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   extractMcpOverlay,
   globalMcpCapableToolNames,
-  mergeMcpConfigDocument,
+  type McpPluginPaths,
+  type McpServer,
+  type McpServerConflictAction,
   mergeRenderedMcpServers,
   parseMcpConfig,
+  renderMcpServers,
+  resolveMcpServerConflicts,
   subtractMcpConfigServers,
   supportsMcpConfig,
 } from "./mcp-config";
@@ -19,6 +23,25 @@ const PLUGIN_PATHS = {
   pluginRoot: "/library/github.com/acme/bundles/react",
   pluginData: "/data/github.com/acme/bundles/react",
 };
+
+function mergeMcpConfigDocument(options: {
+  toolName: ToolName;
+  servers: Record<string, McpServer>;
+  pluginPaths: McpPluginPaths;
+  existingContent?: string;
+  ownedServerNames?: string[];
+  conflictResolutions?: Record<string, McpServerConflictAction>;
+  configPath?: string;
+}) {
+  return mergeRenderedMcpServers({
+    toolName: options.toolName,
+    renderedServers: renderMcpServers(options),
+    existingContent: options.existingContent,
+    ownedServerNames: options.ownedServerNames,
+    conflictResolutions: options.conflictResolutions,
+    configPath: options.configPath,
+  });
+}
 
 describe("parseMcpConfig", () => {
   it("reads a stdio server with its arguments, environment, and working directory", () => {
@@ -650,6 +673,385 @@ describe("server name collisions", () => {
     // Then its own entry is refreshed rather than refused
     expect(document.mcpServers.docs.command).toBe("docs");
   });
+
+  it("skips a colliding JSON server when the existing entry is kept", () => {
+    // Given a configuration declaring "docs" and a bundle declaring it too
+    const existingContent = JSON.stringify({
+      mcpServers: { docs: { command: "user-own" } },
+    });
+    const servers = parseMcpConfig({
+      mcpServers: {
+        docs: { type: "stdio", command: "bundle-docs" },
+        remote: { type: "streamable-http", url: "https://x/mcp" },
+      },
+    });
+
+    // When the collision is resolved by keeping the existing server
+    const merged = mergeMcpConfigDocument({
+      toolName: "claude-code",
+      servers,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "keep-existing" },
+    });
+
+    // Then only the non-colliding server is owned and written
+    expect(merged.serverNames).toEqual(["remote"]);
+    expect(merged.displacedServers).toEqual({});
+    expect(JSON.parse(merged.content).mcpServers.docs).toEqual({
+      command: "user-own",
+    });
+    expect(JSON.parse(merged.content).mcpServers.remote).toBeDefined();
+  });
+
+  it("records and restores a displaced JSON server", () => {
+    // Given a configuration declaring "docs" with the user's own values
+    const existingContent = `${JSON.stringify(
+      { mcpServers: { docs: { command: "user-own" } } },
+      null,
+      2,
+    )}\n`;
+
+    // When the bundle takes over the server and is later removed
+    const merged = mergeMcpConfigDocument({
+      toolName: "claude-code",
+      servers: { ...docs, constructor: docs.docs },
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "use-bundle" },
+    });
+    expect(merged.displacedServers).toEqual({
+      docs: { format: "json", value: { command: "user-own" } },
+    });
+    const restored = subtractMcpConfigServers({
+      toolName: "claude-code",
+      existingContent: merged.content,
+      serverNames: merged.serverNames,
+      displacedServers: merged.displacedServers,
+    });
+
+    // Then the user's original server is back
+    expect(restored.content).toBe(existingContent);
+  });
+
+  it("skips a colliding TOML server when the existing entry is kept", () => {
+    // Given a Codex config declaring "docs" outside Skul's managed block
+    const existingContent =
+      '[mcp_servers.docs] # user docs\ncommand = "user-own"\n';
+
+    // When the collision is resolved by keeping the existing server
+    const merged = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers: docs,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "keep-existing" },
+    });
+
+    // Then the config and ownership exclude the skipped server
+    expect(merged.content).toBe(existingContent);
+    expect(merged.serverNames).toEqual([]);
+  });
+
+  it.each([
+    'instructions = """unfinished',
+    "args = [",
+  ])("refuses to restore a missing Codex server inside an unfinished value (%s)", (existingContent) => {
+    expect(() =>
+      subtractMcpConfigServers({
+        toolName: "codex",
+        existingContent,
+        serverNames: ["docs"],
+        displacedServers: {
+          docs: {
+            format: "toml",
+            content: '[mcp_servers.docs]\ncommand = "old"',
+          },
+        },
+      }),
+    ).toThrow(/Incomplete TOML/);
+  });
+
+  it("restores a missing Codex server without dropping another bundle’s __proto__ server", () => {
+    // Given the repaired configuration lacks the displaced server
+    const original = '[mcp_servers.docs]\ncommand = "original"';
+
+    const existingContent =
+      '# >>> SKUL:MCP BEGIN — managed by skul, do not edit\n[mcp_servers.__proto__]\ncommand = "other"\n# <<< SKUL:MCP END\n';
+
+    // When cleanup retries
+    const restored = subtractMcpConfigServers({
+      toolName: "codex",
+      existingContent,
+      serverNames: ["docs"],
+      displacedServers: { docs: { format: "toml", content: original } },
+    });
+
+    // Then the restored server and the other bundle’s overlay both survive
+    expect(restored.content).toBe(`${existingContent}\n${original}\n`);
+    const overlay = { ["__proto__"]: { command: "other" } };
+    expect(
+      extractMcpOverlay({
+        toolName: "codex",
+        content: restored.content,
+        overlay,
+      }),
+    ).toBe(JSON.stringify(overlay));
+  });
+
+  it("records and restores a displaced TOML server in place", () => {
+    // Given a Codex config declaring "docs" with a multiline array before other sections
+    const existingContent =
+      '# keep me\n\n[mcp_servers.docs] # user docs\ncommand = "user-own"\nargs = [\n  ["nested"]\n]\n\n[profiles."\\U00000061"]\nmodel = "keep"\n\n[[some_array]]\nname = "keep"\n\n# other server\n[mcp_servers.other]\ncommand = "other"\n';
+
+    // When the bundle takes over the server and is later removed
+    const merged = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers: { ...docs, constructor: docs.docs },
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "use-bundle" },
+    });
+    expect(merged.content).not.toContain('command = "user-own"');
+    expect(merged.content).toContain(
+      '# other server\n[mcp_servers.other]\ncommand = "other"',
+    );
+    expect(merged.content).toContain(
+      '[profiles."\\U00000061"]\nmodel = "keep"',
+    );
+    expect(merged.displacedServers).toHaveProperty("docs.format", "toml");
+    const restored = subtractMcpConfigServers({
+      toolName: "codex",
+      existingContent: merged.content,
+      serverNames: merged.serverNames,
+      displacedServers: merged.displacedServers,
+    });
+
+    // Then the user's original declaration and layout are restored
+    expect(restored.content).toBe(existingContent);
+  });
+
+  it("replaces and restores a server table with a contiguous array subtable", () => {
+    // Given docs followed by an array-of-tables subtable of the same server
+    const existingContent =
+      '[mcp_servers.docs]\ncommand = "user"\n\n[[mcp_servers.docs.items]]\nname = "x"\n';
+
+    // When the bundle takes over docs and is later removed
+    const merged = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers: docs,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "use-bundle" },
+    });
+    expect(merged.content).not.toContain("[[mcp_servers.docs.items]]");
+    const restored = subtractMcpConfigServers({
+      toolName: "codex",
+      existingContent: merged.content,
+      serverNames: merged.serverNames,
+      displacedServers: merged.displacedServers,
+    });
+
+    // Then the original table and array subtable return exactly
+    expect(restored.content).toBe(existingContent);
+  });
+
+  it("refuses to replace a TOML server with a preceding array subtable", () => {
+    // Given docs declared after an array-of-tables subtable of the same server
+    const existingContent =
+      '[[mcp_servers.docs.tools]]\nname = "x"\n\n[mcp_servers.docs]\ncommand = "user"\n';
+
+    // When the bundle chooses its own server / Then Skul fails closed
+    expect(() =>
+      mergeMcpConfigDocument({
+        toolName: "codex",
+        servers: docs,
+        pluginPaths: PLUGIN_PATHS,
+        existingContent,
+        conflictResolutions: { docs: "use-bundle" },
+      }),
+    ).toThrow(/subtables separated/);
+
+    // And keeping existing leaves the config unchanged
+    const kept = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers: docs,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "keep-existing" },
+    });
+    expect(kept.content).toBe(existingContent);
+  });
+
+  it("refuses to replace a TOML server with separated subtables", () => {
+    // Given docs declared in a parent table and a subtable after another table
+    const existingContent =
+      '[mcp_servers.docs]\ncommand = "user-own"\n\n[model]\nname = "x"\n\n[mcp_servers.docs.env]\nTOKEN = "secret"\n';
+
+    // When the bundle chooses its own server / Then Skul fails closed
+    expect(() =>
+      mergeMcpConfigDocument({
+        toolName: "codex",
+        servers: docs,
+        pluginPaths: PLUGIN_PATHS,
+        existingContent,
+        conflictResolutions: { docs: "use-bundle" },
+      }),
+    ).toThrow(/subtables separated/);
+
+    // And keeping existing leaves the config unchanged
+    const kept = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers: docs,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "keep-existing" },
+    });
+    expect(kept.content).toBe(existingContent);
+    expect(kept.serverNames).toEqual([]);
+  });
+
+  it("refuses to replace a TOML server when the managed block separates its subtable", async () => {
+    // Given docs above the managed block and its subtable below the block
+    const existingContent =
+      '[mcp_servers.docs]\ncommand = "user-own"\n\n# >>> SKUL:MCP BEGIN — managed by skul, do not edit\n[mcp_servers.other]\ncommand = "other"\n# <<< SKUL:MCP END\n\n[mcp_servers.docs.env]\nTOKEN = "secret"\n';
+
+    // When the bundle chooses its own server / Then Skul fails closed
+    expect(() =>
+      mergeMcpConfigDocument({
+        toolName: "codex",
+        servers: docs,
+        pluginPaths: PLUGIN_PATHS,
+        existingContent,
+        conflictResolutions: { docs: "use-bundle" },
+      }),
+    ).toThrow(/subtables separated/);
+
+    // And the conflict prompt does not offer use-bundle
+    const resolver = vi.fn(async () => ({
+      action: "keep-existing" as const,
+    }));
+    const resolutions = await resolveMcpServerConflicts({
+      toolName: "codex",
+      renderedServers: renderMcpServers({
+        toolName: "codex",
+        servers: docs,
+        pluginPaths: PLUGIN_PATHS,
+      }),
+      existingContent,
+      configPath: ".codex/config.toml",
+      resolveMcpServerConflict: resolver,
+    });
+    expect(resolver).toHaveBeenCalledWith({
+      serverName: "docs",
+      configPath: ".codex/config.toml",
+      canUseBundle: false,
+    });
+    expect(resolutions).toEqual({ docs: "keep-existing" });
+  });
+
+  it.each([
+    ["CRLF", '# keep me\r\n\r\n[mcp_servers.docs]\r\ncommand = "user-own"\r\n'],
+    [
+      "missing final newline",
+      '# keep me\n\n[mcp_servers.docs]\ncommand = "user-own"',
+    ],
+  ])("restores %s TOML documents byte-for-byte", (_label, existingContent) => {
+    // When the bundle takes over docs and is later removed
+    const merged = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers: docs,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "use-bundle" },
+    });
+    const restored = subtractMcpConfigServers({
+      toolName: "codex",
+      existingContent: merged.content,
+      serverNames: merged.serverNames,
+      displacedServers: merged.displacedServers,
+    });
+
+    // Then the original line endings and trailing newline return exactly
+    expect(restored.content).toBe(existingContent);
+  });
+
+  it("fails closed when an owned block table gains a user subtable and removes only the block table", () => {
+    // Given a managed block for docs with a user subtable added after it
+    const block = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers: docs,
+      pluginPaths: PLUGIN_PATHS,
+    }).content;
+    const existingContent = `${block}\n[mcp_servers.docs.env]\nTOKEN = "secret"\n`;
+
+    // When the owning bundle refreshes / Then it leaves the file untouched
+    expect(() =>
+      mergeMcpConfigDocument({
+        toolName: "codex",
+        servers: docs,
+        pluginPaths: PLUGIN_PATHS,
+        existingContent,
+        ownedServerNames: ["docs"],
+      }),
+    ).toThrow(/cannot safely replace/);
+
+    // When the bundle is removed / Then its table goes while the user subtable stays
+    const removed = subtractMcpConfigServers({
+      toolName: "codex",
+      existingContent,
+      serverNames: ["docs"],
+    });
+    expect(removed.content).toContain("[mcp_servers.docs.env]");
+    expect(removed.content).not.toContain('command = "docs"');
+    expect(removed.content).not.toContain("SKUL:MCP BEGIN");
+  });
+
+  it("removes an owned TOML server table outside the managed block", () => {
+    // Given a file without a managed block that still declares the owned server
+    const existingContent =
+      '# keep me\n\n[mcp_servers.docs]\ncommand = "bundle"\n\n[mcp_servers.other]\ncommand = "other"\n';
+
+    // When the bundle is removed
+    const removed = subtractMcpConfigServers({
+      toolName: "codex",
+      existingContent,
+      serverNames: ["docs"],
+    });
+
+    // Then the owned table is removed and unrelated content survives
+    expect(removed.content).not.toContain("[mcp_servers.docs]");
+    expect(removed.content).toContain("# keep me");
+    expect(removed.content).toContain('[mcp_servers.other]\ncommand = "other"');
+  });
+
+  it("restores a displaced TOML server below the managed block byte-for-byte", () => {
+    // Given a managed block followed by a user server table
+    const existingContent =
+      '# >>> SKUL:MCP BEGIN — managed by skul, do not edit\n[mcp_servers.other]\ncommand = "o"\n# <<< SKUL:MCP END\n\n[mcp_servers.docs] # user\ncommand = "u"\n';
+    const servers = parseMcpConfig({
+      mcpServers: { docs: { type: "stdio", command: "bundle" } },
+    });
+
+    // When the bundle takes over docs and is later removed
+    const merged = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "use-bundle" },
+    });
+    expect(merged.content).not.toContain('command = "u"');
+    const restored = subtractMcpConfigServers({
+      toolName: "codex",
+      existingContent: merged.content,
+      serverNames: merged.serverNames,
+      displacedServers: merged.displacedServers,
+    });
+
+    // Then the exact original bytes return
+    expect(restored.content).toBe(existingContent);
+  });
 });
 
 describe("Codex TOML editing", () => {
@@ -838,6 +1240,7 @@ describe("TOML table headers", () => {
     ["a quoted name", '[mcp_servers."docs"]'],
     ["whitespace inside the brackets", "[ mcp_servers . docs ]"],
     ["a sub-table of the same server", "[mcp_servers.docs.env]"],
+    ["a header with a trailing comment", "[mcp_servers.docs] # user docs"],
   ])("refuses a duplicate declared with %s", (_label, header) => {
     // Given a config declaring the same server in one of TOML's spellings
     const existing = `${header}\ncommand = "user-own"\n`;
@@ -849,7 +1252,6 @@ describe("TOML table headers", () => {
   it.each([
     ["a longer name", "[mcp_servers.docs-legacy]"],
     ["a different prefix", "[other_servers.docs]"],
-    ["an array of tables", "[[mcp_servers.docs]]"],
   ])("does not mistake %s for the same server", (_label, header) => {
     // Given a config declaring something that is not this server
     const existing = `${header}\ncommand = "other"\n`;
@@ -858,6 +1260,99 @@ describe("TOML table headers", () => {
     const content = mergeDocs(existing).content;
     expect(content).toContain("[mcp_servers.docs]");
     expect(content).toContain(header);
+  });
+
+  it("ignores a header-like line inside a multiline string", () => {
+    // Given a multiline string that contains what looks like a server header
+    const existing = 'instructions = """\n[mcp_servers.docs]\n"""\n';
+
+    // When a bundle adds "docs" / Then no collision is reported
+    const content = mergeDocs(existing).content;
+    expect(content).toContain('instructions = """\n[mcp_servers.docs]\n"""');
+    expect(content).toContain('[mcp_servers.docs]\ncommand = "docs"');
+  });
+
+  it.each([
+    '[mcp_servers]\ndocs = { command = "user-own" }\n',
+    'mcp_servers.docs.command = "user-own"\n',
+    '[[mcp_servers.docs]]\ncommand = "user-own"\n',
+  ])("refuses an inline or dotted server declaration %j", (existing) => {
+    // Given a valid TOML config declaring "docs" without a server table
+    // When a bundle would add "docs" / Then the collision is refused
+    expect(() => mergeDocs(existing)).toThrow(/"docs" is already declared/);
+  });
+
+  it.each([
+    '[mcp_servers]\ndocs = { command = "user-own" }\n',
+    'mcp_servers.docs.command = "user-own"\n',
+    '[[mcp_servers.docs]]\ncommand = "user-own"\n',
+  ])("refuses to replace an unsupported server shape %j", (existing) => {
+    // Given a valid TOML config declaring "docs" in an unsupported shape
+    // When the user chooses the bundle's server / Then Skul fails closed
+    expect(() =>
+      mergeMcpConfigDocument({
+        toolName: "codex",
+        servers: docs,
+        pluginPaths: PLUGIN_PATHS,
+        existingContent: existing,
+        conflictResolutions: { docs: "use-bundle" },
+      }),
+    ).toThrow(/cannot safely replace/);
+  });
+
+  it("keeps an inline server when the user chooses to keep it", () => {
+    // Given a TOML config declaring "docs" as an inline server entry
+    const existing = '[mcp_servers]\ndocs = { command = "user-own" }\n';
+
+    // When the user keeps the existing server
+    const merged = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers: docs,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent: existing,
+      conflictResolutions: { docs: "keep-existing" },
+    });
+
+    // Then the config is unchanged and no server is owned
+    expect(merged.content).toBe(existing);
+    expect(merged.serverNames).toEqual([]);
+  });
+
+  it("refuses an inline mcp_servers root table", () => {
+    // Given a root inline table for mcp_servers
+    const existing = 'mcp_servers = { docs = { command = "user-own" } }\n';
+
+    // When a bundle would add a server / Then Skul fails closed
+    expect(() => mergeDocs(existing)).toThrow(/inline table/);
+  });
+
+  it("prompts for an inline server and allows keeping it", async () => {
+    // Given a valid TOML config declaring docs as an inline server
+    const existing = '[mcp_servers]\ndocs = { command = "user-own" }\n';
+    const resolver = vi.fn(async () => ({
+      action: "keep-existing" as const,
+    }));
+
+    // When conflict resolution runs
+    const resolutions = await resolveMcpServerConflicts({
+      toolName: "codex",
+      renderedServers: renderMcpServers({
+        toolName: "codex",
+        servers: docs,
+        pluginPaths: PLUGIN_PATHS,
+      }),
+      existingContent: existing,
+      configPath: ".codex/config.toml",
+      resolveMcpServerConflict: resolver,
+    });
+
+    // Then the user is prompted without a replace option and keep-existing is accepted
+    expect(resolver).toHaveBeenCalledWith({
+      serverName: "docs",
+      configPath: ".codex/config.toml",
+      canUseBundle: false,
+    });
+    expect(resolutions).toEqual({ docs: "keep-existing" });
   });
 });
 
@@ -889,6 +1384,16 @@ describe("extractMcpOverlay", () => {
     expect(
       extractMcpOverlay({ toolName: "claude-code", content, overlay }),
     ).toBeNull();
+  });
+
+  it("returns a stored TOML overlay declared outside the managed block", () => {
+    // Given a Codex config whose server table was replaced in place
+    const content = '[mcp_servers.docs]\ncommand = "docs-server"\n';
+
+    // When the overlay is read back / Then it matches the stored text
+    expect(extractMcpOverlay({ toolName: "codex", content, overlay })).toBe(
+      JSON.stringify(overlay),
+    );
   });
 
   it("reports a changed JSON declaration as different from the stored overlay", () => {

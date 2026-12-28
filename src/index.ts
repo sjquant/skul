@@ -48,6 +48,7 @@ import {
   type BundleMaterializationScope,
   type MaterializeBundleResult,
   materializeBundle,
+  prepareMcpServerConflictResolver,
   previewMaterializeBundleWriteTargets,
   readBundleMcpDeclarations,
   resolveMcpRepoRelPath,
@@ -82,14 +83,18 @@ import {
   setGitSkipWorktree,
 } from "./git-index";
 import {
+  assertMcpServerConflictOwner,
   extractMcpOverlay,
   globalMcpCapableToolNames,
+  type McpDisplacedServers,
   type McpServer,
   type McpSubtractResult,
   mergeRenderedMcpServers,
+  parseRenderedMcpServers,
   type RenderedMcpServers,
   renderMcpServers,
   resolveMcpPluginPaths,
+  resolveMcpServerConflicts,
   subtractMcpConfigServers,
 } from "./mcp-config";
 import {
@@ -532,6 +537,15 @@ function createYesPromptClient(
         }
       : {}),
     resolveFileConflict: async () => ({ action: "overwrite" }),
+    resolveMcpServerConflict: async (conflict) => {
+      if (conflict.canUseBundle === false) {
+        throw new Error(
+          `MCP server "${conflict.serverName}" is already declared in ${conflict.configPath} in a form Skul cannot safely replace.\nRerun interactively to keep the existing server, or remove that entry first.`,
+        );
+      }
+
+      return { action: "use-bundle" };
+    },
     confirmManagedFileRemoval: async () => true,
   };
 }
@@ -1271,11 +1285,18 @@ function mergeMcpServerOwnership(
     for (const entry of ownership ?? []) {
       const key = mcpOwnershipKey(entry);
       const existing = merged.get(key);
+      const displacedServers = {
+        ...existing?.displaced_servers,
+        ...entry.displaced_servers,
+      };
 
       merged.set(key, {
         tool: entry.tool,
         path: entry.path,
         servers: [...new Set([...(existing?.servers ?? []), ...entry.servers])],
+        ...(Object.keys(displacedServers).length > 0
+          ? { displaced_servers: displacedServers }
+          : {}),
       });
     }
   }
@@ -1986,9 +2007,12 @@ function assertDistinctMcpOverlayServers(
       const declaringBundle = declaringBundles.get(serverName);
 
       if (declaringBundle && declaringBundle !== overlay.bundle) {
-        throw new Error(
-          `MCP server "${serverName}" is declared by both ${declaringBundle} and ${overlay.bundle} in ${label}.\nSkul will not let one bundle replace another's server: rename or remove one of those entries.`,
-        );
+        assertMcpServerConflictOwner({
+          serverName,
+          ownerBundle: declaringBundle,
+          bundleName: overlay.bundle,
+          configPath: label,
+        });
       }
 
       declaringBundles.set(serverName, overlay.bundle);
@@ -2161,6 +2185,7 @@ function createDefaultPromptClient(libraryDir: string): PromptClient {
     selectBundleFromSelections: promptClient.selectBundleFromSelections,
     selectAgents: promptClient.selectAgents,
     resolveFileConflict: promptClient.resolveFileConflict,
+    resolveMcpServerConflict: promptClient.resolveMcpServerConflict,
     resolveSymlinkConflict:
       process.stdin.isTTY === true && process.stdout.isTTY === true
         ? promptClient.resolveSymlinkConflict
@@ -2887,7 +2912,7 @@ async function updateBundles(options: {
           isRootInstructionPath(filePath),
         ),
       );
-      const trackedShadowPlan = planTrackedShadows({
+      const trackedShadowPlan = await planTrackedShadows({
         repoRoot: gitContext.worktreeRoot,
         bundleDir: path.dirname(cachedBundle.manifestFile),
         manifest: cachedBundle.manifest,
@@ -2907,6 +2932,7 @@ async function updateBundles(options: {
         materializedBundles: currentBundles,
         bundleOrder: nextDesiredState.map((candidate) => candidate.bundle),
         libraryDir: options.libraryDir,
+        resolveMcpServerConflict: options.prompts.resolveMcpServerConflict,
       });
       assertRootInstructionModeCompatibility({
         desiredState: nextDesiredState,
@@ -2983,6 +3009,16 @@ async function updateBundles(options: {
       };
 
       if (bundleStateToReplace) {
+        const mcpPreparation = await prepareBundleMcpMaterialization({
+          scope: materializationScope,
+          bundles: currentBundles,
+          bundleName: entry.bundle,
+          existingBundleState,
+          libraryDir: options.libraryDir,
+          prompts: options.prompts,
+          deferredWriteTargets:
+            trackedShadowPlan.deferredMaterializationTargets,
+        });
         const removalResult = removeManagedPaths(
           gitContext.worktreeRoot,
           excludeShadowedTrackedTargets(
@@ -3004,9 +3040,9 @@ async function updateBundles(options: {
           rootInstructionBaseContents,
           rootInstructionMode: entry.root_instruction_mode,
           resolveFileConflict: options.prompts.resolveFileConflict,
+          ...mcpPreparation,
           resolveSymlinkConflict,
           libraryDir: options.libraryDir,
-          existingMcpServers: ownedMcpServers(existingBundleState),
         });
 
         currentBundles = {
@@ -3474,7 +3510,7 @@ async function applyBundle(options: {
     options.registryFile,
   );
 
-  const trackedShadowPlan = planTrackedShadows({
+  const trackedShadowPlan = await planTrackedShadows({
     repoRoot: gitContext.worktreeRoot,
     bundleDir: path.dirname(preparedBundle.cachedBundle.manifestFile),
     manifest: preparedBundle.cachedBundle.manifest,
@@ -3492,6 +3528,7 @@ async function applyBundle(options: {
     materializedBundles: existingWorktreeState?.bundles ?? {},
     bundleOrder: existingDesiredState.map((entry) => entry.bundle),
     libraryDir: options.libraryDir,
+    resolveMcpServerConflict: options.prompts.resolveMcpServerConflict,
   });
   assertRootInstructionModeCompatibility({
     desiredState: existingDesiredState,
@@ -3592,6 +3629,16 @@ async function applyBundle(options: {
     filePaths: plannedWriteTargets,
   });
 
+  const mcpPreparation = await prepareBundleMcpMaterialization({
+    scope: materializationScope,
+    bundles: existingWorktreeState?.bundles ?? {},
+    bundleName: preparedBundle.cachedBundle.bundle,
+    existingBundleState,
+    libraryDir: options.libraryDir,
+    prompts: options.prompts,
+    deferredWriteTargets: trackedShadowPlan.deferredMaterializationTargets,
+  });
+
   const failedMcpServers = pathsToReplace
     ? removeManagedPaths(gitContext.worktreeRoot, pathsToReplace, {
         restoreCommitted: true,
@@ -3611,9 +3658,9 @@ async function applyBundle(options: {
     rootInstructionBaseContents,
     rootInstructionMode: effectiveRootInstructionMode,
     resolveFileConflict: options.prompts.resolveFileConflict,
+    ...mcpPreparation,
     resolveSymlinkConflict,
     libraryDir: options.libraryDir,
-    existingMcpServers: ownedMcpServers(existingBundleState),
   });
   mcpOwnership.recordMaterialization(materializedResult);
   currentShadowedFiles = applyTrackedShadowPlan({
@@ -6387,7 +6434,7 @@ async function applyWorktree(options: {
     const plannedRootInstructionTargets = new Set(
       plannedWriteTargets.filter((filePath) => isRootInstructionPath(filePath)),
     );
-    const trackedShadowPlan = planTrackedShadows({
+    const trackedShadowPlan = await planTrackedShadows({
       repoRoot: gitContext.worktreeRoot,
       bundleDir: path.dirname(cachedBundle.manifestFile),
       manifest: cachedBundle.manifest,
@@ -6405,6 +6452,7 @@ async function applyWorktree(options: {
       materializedBundles: currentBundles,
       bundleOrder: repoState.desired_state.map((entry) => entry.bundle),
       libraryDir: options.libraryDir,
+      resolveMcpServerConflict: options.prompts.resolveMcpServerConflict,
     });
     assertRootInstructionModeCompatibility({
       desiredState: repoState.desired_state,
@@ -6492,7 +6540,17 @@ async function applyWorktree(options: {
       filePaths: plannedWriteTargets,
     });
 
+    const mcpPreparation = await prepareBundleMcpMaterialization({
+      scope: materializationScope,
+      bundles: currentBundles,
+      bundleName: entry.bundle,
+      existingBundleState,
+      libraryDir: options.libraryDir,
+      prompts: options.prompts,
+      deferredWriteTargets: trackedShadowPlan.deferredMaterializationTargets,
+    });
     let failedMcpServers: McpServerOwnership[] | undefined;
+
     if (replacesExistingToolState && replacementState) {
       const pathsToReplace = excludeShadowedTrackedTargets(
         flattenBundleState(replacementState),
@@ -6536,9 +6594,9 @@ async function applyWorktree(options: {
       rootInstructionBaseContents,
       rootInstructionMode: entry.root_instruction_mode,
       resolveFileConflict: options.prompts.resolveFileConflict,
+      ...mcpPreparation,
       resolveSymlinkConflict,
       libraryDir: options.libraryDir,
-      existingMcpServers: ownedMcpServers(existingBundleState),
     });
     mcpOwnership.recordMaterialization(materializedResult);
 
@@ -6695,7 +6753,7 @@ function intersectDesiredItemSelectors(options: {
   );
 }
 
-function planTrackedShadows(options: {
+async function planTrackedShadows(options: {
   repoRoot: string;
   bundleDir: string;
   manifest: CachedBundle["manifest"];
@@ -6715,7 +6773,8 @@ function planTrackedShadows(options: {
    */
   bundleOrder: readonly string[];
   libraryDir?: string;
-}): TrackedShadowPlan {
+  resolveMcpServerConflict: PromptClient["resolveMcpServerConflict"];
+}): Promise<TrackedShadowPlan> {
   const activeOverlayContents = collectComposedRootInstructionContents({
     bundleDir: options.bundleDir,
     manifest: options.manifest,
@@ -6741,10 +6800,17 @@ function planTrackedShadows(options: {
     }
   }
 
-  const mcpOverlays = planTrackedMcpShadows(options);
+  const mcpShadowPlan = await planTrackedMcpShadows(options);
+  const mcpOverlays = mcpShadowPlan.overlays;
+  const deferredTargetPaths = new Set(trackedTargetPaths);
+
+  for (const filePath of mcpShadowPlan.deferredPaths) {
+    deferredTargetPaths.add(filePath);
+  }
 
   for (const overlay of mcpOverlays) {
     trackedTargetPaths.add(overlay.filePath);
+    deferredTargetPaths.add(overlay.filePath);
   }
 
   // Runs once both kinds of target are known: another bundle may already own
@@ -6764,7 +6830,7 @@ function planTrackedShadows(options: {
         activeShadowPaths: trackedTargetPaths,
       }),
       existingShadowedFiles: options.existingShadowedFiles,
-      deferredMaterializationTargets: trackedTargetPaths,
+      deferredMaterializationTargets: deferredTargetPaths,
       untrackedTargetPaths: new Set(activeRootInstructionPaths),
     };
   }
@@ -6805,7 +6871,7 @@ function planTrackedShadows(options: {
       activeShadowPaths: trackedTargetPaths,
     }),
     existingShadowedFiles: options.existingShadowedFiles,
-    deferredMaterializationTargets: trackedTargetPaths,
+    deferredMaterializationTargets: deferredTargetPaths,
     untrackedTargetPaths,
   };
 }
@@ -6866,20 +6932,26 @@ function bundleOrderIndex(
  * the tool's vocabulary, so a later refresh can fold them into a new committed
  * base without needing the bundle cache again.
  */
-function planTrackedMcpShadows(options: {
+async function planTrackedMcpShadows(options: {
   repoRoot: string;
   bundleDir: string;
   manifest: CachedBundle["manifest"];
   toolNames: ToolName[];
   itemSelectors?: BundleItemSelector[];
   bundleName: string;
+  existingShadowedFiles: Record<string, ShadowedFileState>;
   libraryDir?: string;
-}): PlannedShadowOverlay[] {
+  resolveMcpServerConflict: PromptClient["resolveMcpServerConflict"];
+}): Promise<{
+  overlays: PlannedShadowOverlay[];
+  deferredPaths: string[];
+}> {
   if (!isMcpItemSelected(options.itemSelectors)) {
-    return [];
+    return { overlays: [], deferredPaths: [] };
   }
 
   const overlays: PlannedShadowOverlay[] = [];
+  const deferredPaths: string[] = [];
   // Tools may point at different declaration files, but most point at the same
   // one, so each is read and parsed at most once.
   const declarationsBySource = new Map<string, Record<string, McpServer>>();
@@ -6931,16 +7003,92 @@ function planTrackedMcpShadows(options: {
       declarationsBySource.set(sourcePath, servers);
     }
 
-    const overlay = JSON.stringify(
-      renderMcpServers({
-        toolName,
-        servers,
-        pluginPaths: resolveMcpPluginPaths({
-          bundleDir: options.bundleDir,
-          ...(options.libraryDir ? { libraryDir: options.libraryDir } : {}),
-        }),
+    const renderedServers = renderMcpServers({
+      toolName,
+      servers,
+      pluginPaths: resolveMcpPluginPaths({
+        bundleDir: options.bundleDir,
+        ...(options.libraryDir ? { libraryDir: options.libraryDir } : {}),
       }),
+    });
+    const existingOverlay = options.existingShadowedFiles[
+      filePath
+    ]?.overlays.find(
+      (overlay) =>
+        overlay.bundle === options.bundleName &&
+        overlay.tool === toolName &&
+        overlay.strategy === "merge",
     );
+    const ownedServerNames = existingOverlay
+      ? Object.keys(
+          parseRenderedMcpServers(
+            existingOverlay.overlay,
+            `shadow overlay for ${filePath}`,
+          ),
+        )
+      : [];
+    const otherOverlayOwners = new Map<string, string>();
+
+    for (const overlay of options.existingShadowedFiles[filePath]?.overlays ??
+      []) {
+      if (
+        overlay.bundle === options.bundleName ||
+        overlay.tool !== toolName ||
+        overlay.strategy !== "merge"
+      ) {
+        continue;
+      }
+
+      const servers = parseRenderedMcpServers(
+        overlay.overlay,
+        `shadow overlay for ${filePath}`,
+      );
+
+      for (const serverName of Object.keys(servers)) {
+        if (!otherOverlayOwners.has(serverName)) {
+          otherOverlayOwners.set(serverName, overlay.bundle);
+        }
+      }
+    }
+
+    for (const serverName of Object.keys(renderedServers)) {
+      const owner = otherOverlayOwners.get(serverName);
+
+      if (owner) {
+        assertMcpServerConflictOwner({
+          serverName,
+          ownerBundle: owner,
+          bundleName: options.bundleName,
+          configPath: filePath,
+        });
+      }
+    }
+
+    const conflictResolutions = await resolveMcpServerConflicts({
+      toolName,
+      renderedServers,
+      existingContent: headBlob.content,
+      ownedServerNames,
+      configPath: filePath,
+      resolveMcpServerConflict: options.resolveMcpServerConflict,
+    });
+    const keptEntries: Array<[string, Record<string, unknown>]> = [];
+
+    for (const [serverName, rendered] of Object.entries(renderedServers)) {
+      if (
+        Object.hasOwn(conflictResolutions, serverName) &&
+        conflictResolutions[serverName] === "keep-existing"
+      ) {
+        continue;
+      }
+
+      keptEntries.push([serverName, rendered]);
+    }
+
+    if (keptEntries.length === 0) {
+      deferredPaths.push(filePath);
+      continue;
+    }
 
     overlays.push({
       filePath,
@@ -6949,12 +7097,12 @@ function planTrackedMcpShadows(options: {
         tool: toolName,
         bundle: options.bundleName,
         strategy: "merge",
-        overlay,
+        overlay: JSON.stringify(Object.fromEntries(keptEntries)),
       },
     });
   }
 
-  return overlays;
+  return { overlays, deferredPaths };
 }
 
 /** Rejects append/replace mixtures before any bundle files are removed or written. */
@@ -7007,9 +7155,15 @@ function assertTrackedShadowConflicts(options: {
         continue;
       }
 
-      const ownsPath = Object.values(bundleState.tools).some((toolState) =>
-        toolState.files.includes(targetPath),
-      );
+      const ownsPath =
+        Object.values(bundleState.tools).some(
+          (toolState) =>
+            toolState.files.includes(targetPath) ||
+            Object.hasOwn(toolState.mcp_servers ?? {}, targetPath),
+        ) ||
+        (bundleState.pending_mcp_cleanup ?? []).some(
+          (ownership) => ownership.path === targetPath,
+        );
 
       if (ownsPath) {
         throw new Error(
@@ -7361,6 +7515,9 @@ function excludeShadowedTrackedTargets(
       ([filePath]) => !deferredMaterializationTargets.has(filePath),
     ),
   );
+  const mcpServers = state.mcp_servers.filter(
+    (ownership) => !deferredMaterializationTargets.has(ownership.path),
+  );
 
   return {
     files,
@@ -7368,7 +7525,7 @@ function excludeShadowedTrackedTargets(
     ...(state.directories !== undefined
       ? { directories: state.directories }
       : {}),
-    mcp_servers: state.mcp_servers,
+    mcp_servers: mcpServers,
   };
 }
 
@@ -7456,11 +7613,19 @@ function flattenBundleState(
     mcp_servers: mergeMcpServerOwnership([
       ...toolEntries.map(([toolName, toolState]) =>
         Object.entries(toolState.mcp_servers ?? {}).map(
-          ([filePath, servers]) => ({
-            tool: toolName,
-            path: filePath,
-            servers,
-          }),
+          ([filePath, servers]) => {
+            const displacedServers =
+              toolState.mcp_displaced_servers?.[filePath];
+
+            return {
+              tool: toolName,
+              path: filePath,
+              servers,
+              ...(displacedServers !== undefined
+                ? { displaced_servers: displacedServers }
+                : {}),
+            };
+          },
         ),
       ),
       bundleState.pending_mcp_cleanup,
@@ -7468,26 +7633,105 @@ function flattenBundleState(
   };
 }
 
-/**
- * The MCP servers a bundle already holds, for a re-materialization to replace.
- *
- * Materialization looks these up by configuration path, so the shape it wants
- * is not the one a removal wants; converting here keeps that difference out of
- * every caller that re-applies a bundle.
- */
-function ownedMcpServers(
-  bundleState?: MaterializedBundleState,
-): Record<string, string[]> {
+/** The MCP servers and displaced entries a bundle holds for a refresh. */
+function ownedMcpMaterialization(bundleState?: MaterializedBundleState): {
+  servers: Record<string, string[]>;
+  displaced: Record<string, McpDisplacedServers>;
+} {
   if (!bundleState) {
-    return {};
+    return { servers: {}, displaced: {} };
+  }
+
+  const ownerships = flattenBundleState(bundleState).mcp_servers;
+
+  return {
+    servers: Object.fromEntries(
+      ownerships.map((ownership) => [ownership.path, ownership.servers]),
+    ),
+    displaced: Object.fromEntries(
+      ownerships.flatMap((ownership) =>
+        ownership.displaced_servers
+          ? [[ownership.path, ownership.displaced_servers] as const]
+          : [],
+      ),
+    ),
+  };
+}
+
+/** Maps each MCP server path and name to the other bundle that owns it. */
+function collectOtherMcpServerOwners(
+  bundles: MaterializedState["bundles"],
+  currentBundle: string,
+): Record<string, Record<string, string>> {
+  const ownersByPath = new Map<string, Map<string, string>>();
+
+  for (const [bundleName, bundleState] of Object.entries(bundles)) {
+    if (bundleName === currentBundle) {
+      continue;
+    }
+
+    for (const ownership of flattenBundleState(bundleState).mcp_servers) {
+      const owners =
+        ownersByPath.get(ownership.path) ?? new Map<string, string>();
+
+      for (const serverName of ownership.servers) {
+        if (!owners.has(serverName)) {
+          owners.set(serverName, bundleName);
+        }
+      }
+
+      ownersByPath.set(ownership.path, owners);
+    }
   }
 
   return Object.fromEntries(
-    flattenBundleState(bundleState).mcp_servers.map((ownership) => [
-      ownership.path,
-      ownership.servers,
+    Array.from(ownersByPath, ([filePath, owners]) => [
+      filePath,
+      Object.fromEntries(owners),
     ]),
   );
+}
+
+/** Prepares MCP ownership, conflict resolution, and displaced backups for a materialization. */
+async function prepareBundleMcpMaterialization(options: {
+  scope: BundleMaterializationScope;
+  bundles: MaterializedState["bundles"];
+  bundleName: string;
+  existingBundleState?: MaterializedBundleState;
+  libraryDir?: string;
+  prompts: PromptClient;
+  deferredWriteTargets?: Set<string>;
+}): Promise<{
+  existingMcpServers: Record<string, string[]>;
+  existingMcpDisplacedServers: Record<string, McpDisplacedServers>;
+  otherMcpServerOwners: Record<string, Record<string, string>>;
+  resolveMcpServerConflict: PromptClient["resolveMcpServerConflict"];
+}> {
+  const ownedMcp = ownedMcpMaterialization(options.existingBundleState);
+  const existingMcpServers = ownedMcp.servers;
+  const existingMcpDisplacedServers = ownedMcp.displaced;
+  const otherMcpServerOwners = collectOtherMcpServerOwners(
+    options.bundles,
+    options.bundleName,
+  );
+  const resolveMcpServerConflict = options.existingBundleState
+    ? await prepareMcpServerConflictResolver({
+        scope: options.scope,
+        bundleName: options.bundleName,
+        libraryDir: options.libraryDir,
+        existingMcpServers,
+        otherMcpServerOwners,
+        resolveMcpServerConflict: options.prompts.resolveMcpServerConflict,
+        deferredWriteTargets: options.deferredWriteTargets,
+      })
+    : options.prompts.resolveMcpServerConflict;
+
+  return {
+    existingMcpServers,
+    existingMcpDisplacedServers,
+    otherMcpServerOwners,
+    resolveMcpServerConflict,
+  };
 }
 
 function selectExistingBundleToolState(
@@ -7535,6 +7779,9 @@ function buildMaterializedToolStates(
         ...(selectedItems !== undefined ? { items: selectedItems } : {}),
         ...(Object.keys(toolResult.mcpServers).length > 0
           ? { mcp_servers: toolResult.mcpServers }
+          : {}),
+        ...(Object.keys(toolResult.mcpDisplacedServers).length > 0
+          ? { mcp_displaced_servers: toolResult.mcpDisplacedServers }
           : {}),
       } satisfies MaterializedToolState,
     ]),
@@ -7606,7 +7853,25 @@ function withoutOwnedMcpServers(
       ),
     );
     const servers = ownership.servers.filter((name) => !owned.has(name));
-    return servers.length > 0 ? [{ ...ownership, servers }] : [];
+    const { displaced_servers: displacedServers, ...rest } = ownership;
+    const remainingDisplaced = displacedServers
+      ? Object.fromEntries(
+          Object.entries(displacedServers).filter(([name]) => !owned.has(name)),
+        )
+      : undefined;
+
+    return servers.length > 0
+      ? [
+          {
+            ...rest,
+            servers,
+            ...(remainingDisplaced !== undefined &&
+            Object.keys(remainingDisplaced).length > 0
+              ? { displaced_servers: remainingDisplaced }
+              : {}),
+          },
+        ]
+      : [];
   });
 }
 
@@ -7718,7 +7983,7 @@ function releaseManagedMcpServers(options: {
     // Ownership remains recorded so a later remove, reset, or apply can retry.
     let result: McpSubtractResult | null;
     try {
-      result = subtractOwnedMcpServers(targetPath, ownership);
+      result = subtractOwnedMcpServers(options.repoRoot, ownership);
     } catch (error) {
       reportCommandWarning(
         `[skul] Leaving ${relativePath} untouched: ${
@@ -8606,6 +8871,15 @@ async function applyBundleGlobal(options: {
     }
   }
 
+  const mcpPreparation = await prepareBundleMcpMaterialization({
+    scope: materializationScope,
+    bundles: existingBundles,
+    bundleName: preparedBundle.cachedBundle.bundle,
+    existingBundleState,
+    libraryDir: options.libraryDir,
+    prompts: options.prompts,
+  });
+
   const failedMcpServers = pathsToReplace
     ? removeManagedPaths(options.homeDir, pathsToReplace, {
         restoreCommitted: false,
@@ -8621,9 +8895,9 @@ async function applyBundleGlobal(options: {
     rootInstructionBaseContents,
     rootInstructionMode: effectiveRootInstructionMode,
     resolveFileConflict: options.prompts.resolveFileConflict,
+    ...mcpPreparation,
     resolveSymlinkConflict,
     libraryDir: options.libraryDir,
-    existingMcpServers: ownedMcpServers(existingBundleState),
   });
   mcpOwnership.recordMaterialization(materializedResult);
 
@@ -9864,10 +10138,23 @@ async function applyGlobal(options: {
 function buildMaterializationStatusJson(
   status: ReturnType<typeof collectMaterializationStatus>,
 ) {
+  const pendingMcpCleanup = status.pending_mcp_cleanup
+    ? Object.fromEntries(
+        Object.entries(status.pending_mcp_cleanup).map(
+          ([bundleName, ownerships]) => [
+            bundleName,
+            ownerships.map(({ tool, path, servers }) => ({
+              tool,
+              path,
+              servers,
+            })),
+          ],
+        ),
+      )
+    : undefined;
+
   return {
-    ...(status.pending_mcp_cleanup
-      ? { pending_mcp_cleanup: status.pending_mcp_cleanup }
-      : {}),
+    ...(pendingMcpCleanup ? { pending_mcp_cleanup: pendingMcpCleanup } : {}),
     bundles: Object.fromEntries(
       Object.entries(status.bundles).map(([bundleName, bundleState]) => [
         bundleName,
@@ -9987,30 +10274,37 @@ function canSubtractOwnedMcpServers(
   ownership: McpServerOwnership,
 ): boolean {
   try {
-    subtractOwnedMcpServers(
-      path.join(repoRoot, ...ownership.path.split("/")),
-      ownership,
-    );
+    subtractOwnedMcpServers(repoRoot, ownership);
     return true;
   } catch {
     return false;
   }
 }
 
-/**
- * Computes the content left once an ownership's servers are subtracted, or null
- * when the file is already gone. Throws when the file cannot be read as MCP
- * configuration.
- */
 function subtractOwnedMcpServers(
-  targetPath: string,
+  repoRoot: string,
   ownership: McpServerOwnership,
 ): McpSubtractResult | null {
-  if (!fs.existsSync(targetPath)) return null;
+  const link = findSymlinkInPath(repoRoot, ownership.path);
+  if (link) {
+    throw new Error(`MCP configuration path must not be a symlink: ${link}`);
+  }
+  const targetPath = path.join(repoRoot, ...ownership.path.split("/"));
+  if (!fs.existsSync(targetPath)) {
+    if (Object.keys(ownership.displaced_servers ?? {}).length) {
+      throw new Error(
+        "Recreate the missing configuration to restore displaced MCP servers",
+      );
+    }
+    return null;
+  }
   return subtractMcpConfigServers({
     toolName: ownership.tool,
     existingContent: fs.readFileSync(targetPath, "utf8"),
     serverNames: ownership.servers,
+    ...(ownership.displaced_servers !== undefined
+      ? { displacedServers: ownership.displaced_servers }
+      : {}),
     configPath: ownership.path,
   });
 }

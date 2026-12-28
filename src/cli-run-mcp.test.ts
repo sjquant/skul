@@ -990,26 +990,766 @@ describe("skul add with an Agent Plugins mcp.json", () => {
     ).toBe(existing);
   });
 
-  it("refuses when Codex already declares a server of the same name", async () => {
-    // Given a Codex config that already declares a "docs" server
+  it("keeps an existing JSON server when the user chooses to keep it", async () => {
+    // Given a user configuration that already declares the "docs" server
     const homeDir = createHomeDir();
     const cwd = createRepository();
     writeMcpBundle(homeDir);
-    fs.mkdirSync(path.join(cwd, ".codex"), { recursive: true });
+    const existing = {
+      mcpServers: { docs: { type: "stdio", command: "user-docs" } },
+    };
     fs.writeFileSync(
-      path.join(cwd, ".codex", "config.toml"),
-      '[mcp_servers.docs]\ncommand = "user-own"\n',
+      path.join(cwd, ".mcp.json"),
+      `${JSON.stringify(existing, null, 2)}\n`,
+    );
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "keep-existing" as const,
+    }));
+
+    // When the bundle is added and the user keeps the existing server
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the existing server survives while the bundle's other server is added
+    expect(resolveMcpServerConflict).toHaveBeenCalledWith({
+      serverName: "docs",
+      configPath: ".mcp.json",
+    });
+    expect(readMcpServers(path.join(cwd, ".mcp.json")).docs).toEqual({
+      type: "stdio",
+      command: "user-docs",
+    });
+    expect(readMcpServers(path.join(cwd, ".mcp.json"))).toHaveProperty(
+      "remote",
     );
 
-    // When the bundle is added / Then Skul refuses rather than writing a
-    // duplicate table, which would make the whole config unparseable
+    // And removal leaves the existing server untouched
+    await run(["remove", BUNDLE, "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    expect(readJson(path.join(cwd, ".mcp.json"))).toEqual(existing);
+  });
+
+  it("preserves edits made while choosing a replacement MCP server", async () => {
+    // Given a collision in an untracked configuration
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    const file = path.join(cwd, ".mcp.json");
+    writeMcpBundle(homeDir);
+    fs.writeFileSync(file, '{"mcpServers":{"docs":{"command":"old"}}}');
+    const edited = '{"mcpServers":{"docs":{"command":"edited"}}}';
+
+    // When the file changes during the prompt
+    const prompts = createPromptClientStub({
+      resolveMcpServerConflict: async () => {
+        fs.writeFileSync(file, edited);
+        return { action: "use-bundle" };
+      },
+    });
+
+    // Then installation stops without overwriting the edit
+    await expect(
+      run(["add", SOURCE, BUNDLE, "--agent", "claude-code"], {
+        homeDir,
+        cwd,
+        prompts,
+      }),
+    ).rejects.toThrow(/MCP configuration changed/);
+    expect(fs.readFileSync(file, "utf8")).toBe(edited);
+  });
+
+  it("restores a displaced JSON server when the bundle is removed", async () => {
+    // Given a user configuration that already declares the "docs" server
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir);
+    const original = `${JSON.stringify(
+      {
+        mcpServers: {
+          docs: { type: "stdio", command: "user-docs" },
+        },
+      },
+      null,
+      2,
+    )}\n`;
+    fs.writeFileSync(path.join(cwd, ".mcp.json"), original);
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "use-bundle" as const,
+    }));
+
+    // When the bundle takes over the existing server
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the bundle's server is written and the collision was resolved once
+    expect(resolveMcpServerConflict).toHaveBeenCalledWith({
+      serverName: "docs",
+      configPath: ".mcp.json",
+    });
+    expect(readMcpServers(path.join(cwd, ".mcp.json")).docs).toMatchObject({
+      type: "stdio",
+      command: "docs-server",
+    });
+
+    // And removal restores the displaced server and the original file
+    await run(["remove", BUNDLE, "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    expect(fs.readFileSync(path.join(cwd, ".mcp.json"), "utf8")).toBe(original);
+  });
+
+  it("keeps restoring a displaced server after the bundle is reapplied", async () => {
+    // Given a bundle that took over a user's "docs" server
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir);
+    const original = `${JSON.stringify(
+      { mcpServers: { docs: { type: "stdio", command: "user-docs" } } },
+      null,
+      2,
+    )}\n`;
+    fs.writeFileSync(path.join(cwd, ".mcp.json"), original);
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({
+        resolveMcpServerConflict: async () => ({ action: "use-bundle" }),
+      }),
+    });
+
+    // When the bundle updates its server and is applied again
+    writeMcpBundle(homeDir, {
+      mcpServers: { docs: { type: "stdio", command: "docs-v2" } },
+    });
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "use-bundle" as const,
+    }));
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the refresh does not ask again and still keeps the displaced entry
+    expect(resolveMcpServerConflict).not.toHaveBeenCalled();
+    expect(readMcpServers(path.join(cwd, ".mcp.json")).docs).toMatchObject({
+      command: "docs-v2",
+    });
+    await run(["remove", BUNDLE, "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    expect(fs.readFileSync(path.join(cwd, ".mcp.json"), "utf8")).toBe(original);
+  });
+
+  it("uses the bundle server with --yes and restores the existing server on removal", async () => {
+    // Given a user configuration already declaring the bundle's server
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir, {
+      mcpServers: { docs: { type: "stdio", command: "docs-server" } },
+    });
+    const configPath = path.join(cwd, ".mcp.json");
+    fs.writeFileSync(
+      configPath,
+      `${JSON.stringify(
+        { mcpServers: { docs: { type: "stdio", command: "user-docs" } } },
+        null,
+        2,
+      )}\n`,
+    );
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "keep-existing" as const,
+    }));
+
+    // When the bundle is added with --yes
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the interactive resolver is skipped and the bundle server wins
+    expect(resolveMcpServerConflict).not.toHaveBeenCalled();
+    expect(readMcpServers(configPath).docs).toMatchObject({
+      command: "docs-server",
+    });
+
+    // And removal restores the displaced server
+    await run(["remove", BUNDLE, "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    expect(readMcpServers(configPath).docs).toMatchObject({
+      command: "user-docs",
+    });
+  });
+
+  it("defers Codex restoration while its configuration directory is a symlink", async () => {
+    // Given an install that displaced a private server
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    const options = { homeDir, cwd, prompts: createPromptClientStub() };
+    writeMcpBundle(homeDir);
+    const directory = path.join(cwd, ".codex");
+    const file = path.join(directory, "config.toml");
+    fs.mkdirSync(directory);
+    const original = '[mcp_servers.docs]\ncommand = "private"\n';
+    fs.writeFileSync(file, original);
+    await run(["add", SOURCE, BUNDLE, "--agent", "codex", "-y"], options);
+
+    // When the project directory points outside the repository during removal
+    const outside = createHomeDir();
+    const otherFile = path.join(outside, "config.toml");
+    fs.writeFileSync(otherFile, 'model = "keep"\n');
+    fs.renameSync(directory, `${directory}-saved`);
+    fs.symlinkSync(outside, directory, "dir");
+    await runWithoutConsoleWarnings(() =>
+      run(["remove", BUNDLE, "-y"], options),
+    );
+
+    // Then the outside file stays untouched and the backup remains available
+    expect(fs.readFileSync(otherFile, "utf8")).toBe('model = "keep"\n');
+    fs.unlinkSync(directory);
+    fs.renameSync(`${directory}-saved`, directory);
+    await run(["remove", BUNDLE, "-y"], options);
+    expect(fs.readFileSync(file, "utf8")).toBe(original);
+  });
+
+  it("restores a displaced Codex server when the bundle is removed", async () => {
+    // Given a Codex config that already declares the "docs" server
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir);
+    const original =
+      '# keep me\nmodel = "gpt-5"\n\n[mcp_servers.docs]\ncommand = "user-own"\n';
+    fs.mkdirSync(path.join(cwd, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, ".codex", "config.toml"), original);
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "use-bundle" as const,
+    }));
+
+    // When the bundle takes over the existing server
+    await run(["add", SOURCE, BUNDLE, "--agent", "codex"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the bundle's table replaces the user's without a duplicate
+    const merged = fs.readFileSync(
+      path.join(cwd, ".codex", "config.toml"),
+      "utf8",
+    );
+    expect(merged).toContain('command = "docs-server"');
+    expect(merged).not.toContain('command = "user-own"');
+    expect(merged.match(/\[mcp_servers\.docs\]/g)).toHaveLength(1);
+
+    // And removal restores the displaced Codex server
+    await run(["remove", BUNDLE, "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    expect(
+      fs.readFileSync(path.join(cwd, ".codex", "config.toml"), "utf8"),
+    ).toBe(original);
+  });
+
+  it("keeps an inline Codex server when the prompt only offers keep-existing", async () => {
+    // Given a Codex config declaring docs as an unsupported inline entry
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir, {
+      mcpServers: { docs: { type: "stdio", command: "docs-server" } },
+    });
+    const existing = '[mcp_servers]\ndocs = { command = "user-own" }\n';
+    fs.mkdirSync(path.join(cwd, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, ".codex", "config.toml"), existing);
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "keep-existing" as const,
+    }));
+
+    // When the bundle asks how to resolve the collision
+    await run(["add", SOURCE, BUNDLE, "--agent", "codex"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the prompt marks the declaration unreplaceable and the file survives
+    expect(resolveMcpServerConflict).toHaveBeenCalledWith({
+      serverName: "docs",
+      configPath: ".codex/config.toml",
+      canUseBundle: false,
+    });
+    expect(
+      fs.readFileSync(path.join(cwd, ".codex", "config.toml"), "utf8"),
+    ).toBe(existing);
+  });
+
+  it("refuses --yes for a Codex declaration that cannot be replaced", async () => {
+    // Given a Codex config declaring docs as an unsupported inline entry
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir, {
+      mcpServers: { docs: { type: "stdio", command: "docs-server" } },
+    });
+    const existing = '[mcp_servers]\ndocs = { command = "user-own" }\n';
+    fs.mkdirSync(path.join(cwd, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, ".codex", "config.toml"), existing);
+
+    // When the bundle is added with --yes / Then Skul fails closed
     await expect(
       run(["add", SOURCE, BUNDLE, "--agent", "codex", "-y"], {
         homeDir,
         cwd,
         prompts: createPromptClientStub(),
       }),
-    ).rejects.toThrowError(/"docs" is already declared/);
+    ).rejects.toThrow(/cannot safely replace/);
+    expect(
+      fs.readFileSync(path.join(cwd, ".codex", "config.toml"), "utf8"),
+    ).toBe(existing);
+  });
+
+  it("keeps restoring a displaced Codex server after the bundle is reapplied", async () => {
+    // Given a Codex bundle that took over a user's "docs" server
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir);
+    const original =
+      '# keep me\n\n[mcp_servers.docs] # user docs\ncommand = "user-own"\n\n# other server\n[mcp_servers.other]\ncommand = "other"\n';
+    fs.mkdirSync(path.join(cwd, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, ".codex", "config.toml"), original);
+    await run(["add", SOURCE, BUNDLE, "--agent", "codex"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({
+        resolveMcpServerConflict: async () => ({ action: "use-bundle" }),
+      }),
+    });
+
+    // When the bundle updates its server and is applied again
+    writeMcpBundle(homeDir, {
+      mcpServers: { docs: { type: "stdio", command: "docs-v2" } },
+    });
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "use-bundle" as const,
+    }));
+    await run(["add", SOURCE, BUNDLE, "--agent", "codex"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the refresh does not duplicate the table or ask again
+    expect(resolveMcpServerConflict).not.toHaveBeenCalled();
+    const merged = fs.readFileSync(
+      path.join(cwd, ".codex", "config.toml"),
+      "utf8",
+    );
+    expect(merged).toContain('command = "docs-v2"');
+    expect(merged.match(/\[mcp_servers\.docs\]/g)).toHaveLength(1);
+
+    // And removal still restores the original table
+    await run(["remove", BUNDLE, "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    expect(
+      fs.readFileSync(path.join(cwd, ".codex", "config.toml"), "utf8"),
+    ).toBe(original);
+  });
+
+  it("refuses to let another bundle replace a JSON server owned by a bundle", async () => {
+    // Given one bundle owns the "docs" server in a shared JSON config
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    for (const bundle of ["one", "two"]) {
+      writeBundleFile(
+        homeDir,
+        SOURCE,
+        bundle,
+        "mcp.json",
+        JSON.stringify({
+          mcpServers: {
+            docs: { type: "stdio", command: bundle },
+          },
+        }),
+      );
+    }
+    await run(["add", SOURCE, "one", "--agent", "claude-code", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+
+    // When a second bundle declares the same server
+    await expect(
+      run(["add", SOURCE, "two", "--agent", "claude-code", "-y"], {
+        homeDir,
+        cwd,
+        prompts: createPromptClientStub(),
+      }),
+    ).rejects.toThrowError(
+      /MCP server "docs" is declared by both one and two in \.mcp\.json/,
+    );
+
+    // Then the first bundle keeps its server
+    expect(readMcpServers(path.join(cwd, ".mcp.json")).docs).toMatchObject({
+      command: "one",
+    });
+
+    // And the ownership still refuses even after the server disappears from disk
+    fs.writeFileSync(
+      path.join(cwd, ".mcp.json"),
+      `${JSON.stringify({ mcpServers: {} }, null, 2)}\n`,
+    );
+    await expect(
+      run(["add", SOURCE, "two", "--agent", "claude-code", "-y"], {
+        homeDir,
+        cwd,
+        prompts: createPromptClientStub(),
+      }),
+    ).rejects.toThrowError(
+      /MCP server "docs" is declared by both one and two in \.mcp\.json/,
+    );
+  });
+
+  it("refuses to let another bundle replace a Codex server owned by a bundle", async () => {
+    // Given one bundle owns the "docs" table in Codex's config
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    for (const bundle of ["one", "two"]) {
+      writeBundleFile(
+        homeDir,
+        SOURCE,
+        bundle,
+        "mcp.json",
+        JSON.stringify({
+          mcpServers: {
+            docs: { type: "stdio", command: bundle },
+          },
+        }),
+      );
+    }
+    await run(["add", SOURCE, "one", "--agent", "codex", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+
+    // When a second bundle declares the same server
+    await expect(
+      run(["add", SOURCE, "two", "--agent", "codex", "-y"], {
+        homeDir,
+        cwd,
+        prompts: createPromptClientStub(),
+      }),
+    ).rejects.toThrowError(
+      /MCP server "docs" is declared by both one and two in \.codex\/config\.toml/,
+    );
+
+    // Then the first bundle keeps its table
+    const config = fs.readFileSync(
+      path.join(cwd, ".codex", "config.toml"),
+      "utf8",
+    );
+    expect(config).toContain('command = "one"');
+    expect(config).not.toContain('command = "two"');
+    expect(config.match(/\[mcp_servers\.docs\]/g)).toHaveLength(1);
+  });
+
+  it("keeps installed files and servers when a refresh cancels an MCP conflict", async () => {
+    // Given an installed bundle with a skill and MCP servers beside a user server
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundleWithSkill(homeDir);
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    const configPath = path.join(cwd, ".mcp.json");
+    const current = readJson(configPath) as {
+      mcpServers: Record<string, unknown>;
+    };
+    current.mcpServers.extra = { command: "user-extra" };
+    fs.writeFileSync(configPath, `${JSON.stringify(current, null, 2)}\n`);
+
+    // When a bundle update introduces a collision and the user cancels
+    writeMcpBundle(homeDir, {
+      mcpServers: {
+        ...MCP_CONFIG.mcpServers,
+        extra: { type: "stdio", command: "bundle-extra" },
+      },
+    });
+    const resolveMcpServerConflict = vi.fn(async () => {
+      throw new Error("conflict cancelled");
+    });
+    await expect(
+      run(["add", SOURCE, BUNDLE, "--agent", "claude-code"], {
+        homeDir,
+        cwd,
+        prompts: createPromptClientStub({ resolveMcpServerConflict }),
+      }),
+    ).rejects.toThrowError("conflict cancelled");
+
+    // Then the installed files and old servers remain intact
+    expect(resolveMcpServerConflict).toHaveBeenCalledWith({
+      serverName: "extra",
+      configPath: ".mcp.json",
+    });
+    expect(fs.existsSync(path.join(cwd, ".claude/skills/guide/SKILL.md"))).toBe(
+      true,
+    );
+    const servers = readMcpServers(configPath);
+    expect(Object.keys(servers).sort()).toEqual(["docs", "extra", "remote"]);
+    expect(servers.docs).toMatchObject({ command: "docs-server" });
+    expect(servers.extra).toEqual({ command: "user-extra" });
+  });
+
+  it("resolves a new MCP conflict once during refresh and restores both displaced servers", async () => {
+    // Given a bundle that displaced docs and then collides with user extra
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir);
+    const configPath = path.join(cwd, ".mcp.json");
+    fs.writeFileSync(
+      configPath,
+      `${JSON.stringify(
+        { mcpServers: { docs: { type: "stdio", command: "user-docs" } } },
+        null,
+        2,
+      )}\n`,
+    );
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({
+        resolveMcpServerConflict: async () => ({ action: "use-bundle" }),
+      }),
+    });
+    const current = readJson(configPath) as {
+      mcpServers: Record<string, unknown>;
+    };
+    current.mcpServers.extra = {
+      type: "stdio",
+      command: "user-extra",
+    };
+    fs.writeFileSync(configPath, `${JSON.stringify(current, null, 2)}\n`);
+    writeMcpBundle(homeDir, {
+      mcpServers: {
+        ...MCP_CONFIG.mcpServers,
+        extra: { type: "stdio", command: "bundle-extra" },
+      },
+    });
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "use-bundle" as const,
+    }));
+
+    // When the bundle refreshes
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the new collision prompts once and overwrites both servers
+    expect(resolveMcpServerConflict).toHaveBeenCalledTimes(1);
+    expect(resolveMcpServerConflict).toHaveBeenCalledWith({
+      serverName: "extra",
+      configPath: ".mcp.json",
+    });
+    expect(readMcpServers(configPath).extra).toMatchObject({
+      command: "bundle-extra",
+    });
+
+    // And removal restores both displaced user servers
+    await run(["remove", BUNDLE, "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    expect(readJson(configPath)).toEqual({
+      mcpServers: {
+        docs: { type: "stdio", command: "user-docs" },
+        extra: { type: "stdio", command: "user-extra" },
+      },
+    });
+  });
+
+  it("keeps another bundle's server while restoring a displaced JSON server", async () => {
+    // Given bundle A displaces docs and bundle B adds beta to the same file
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    const configPath = path.join(cwd, ".mcp.json");
+    fs.writeFileSync(
+      configPath,
+      `${JSON.stringify(
+        { mcpServers: { docs: { type: "stdio", command: "user-docs" } } },
+        null,
+        2,
+      )}\n`,
+    );
+    for (const [bundle, server] of [
+      ["a", "docs"],
+      ["b", "beta"],
+    ] as const) {
+      writeBundleFile(
+        homeDir,
+        SOURCE,
+        bundle,
+        "mcp.json",
+        JSON.stringify({
+          mcpServers: {
+            [server]: { type: "stdio", command: bundle },
+          },
+        }),
+      );
+    }
+    await run(["add", SOURCE, "a", "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({
+        resolveMcpServerConflict: async () => ({ action: "use-bundle" }),
+      }),
+    });
+    await run(["add", SOURCE, "b", "--agent", "claude-code", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+
+    // When bundle A is removed
+    await run(["remove", "a", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+
+    // Then docs is restored and beta remains
+    expect(readMcpServers(configPath)).toEqual({
+      docs: { type: "stdio", command: "user-docs" },
+      beta: { type: "stdio", command: "b" },
+    });
+  });
+
+  it("keeps another bundle's server while restoring a displaced Codex server", async () => {
+    // Given bundle A displaces docs and bundle B adds beta to Codex's config
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    const configPath = path.join(cwd, ".codex", "config.toml");
+    const original = '[mcp_servers.docs]\ncommand = "user-docs"\n';
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(configPath, original);
+    for (const [bundle, server] of [
+      ["a", "docs"],
+      ["b", "beta"],
+    ] as const) {
+      writeBundleFile(
+        homeDir,
+        SOURCE,
+        bundle,
+        "mcp.json",
+        JSON.stringify({
+          mcpServers: {
+            [server]: { type: "stdio", command: bundle },
+          },
+        }),
+      );
+    }
+    await run(["add", SOURCE, "a", "--agent", "codex"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({
+        resolveMcpServerConflict: async () => ({ action: "use-bundle" }),
+      }),
+    });
+    await run(["add", SOURCE, "b", "--agent", "codex", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+
+    // When bundle A is removed
+    await run(["remove", "a", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+
+    // Then docs is restored and beta remains
+    const config = fs.readFileSync(configPath, "utf8");
+    expect(config).toContain('[mcp_servers.docs]\ncommand = "user-docs"');
+    expect(config).toContain('[mcp_servers.beta]\ncommand = "b"');
+  });
+
+  it("restores a displaced server after a missing configuration is recreated empty", async () => {
+    // Given a bundle displaced docs and MCP removal found the configuration missing
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    const configPath = path.join(cwd, ".mcp.json");
+    writeMcpBundleWithSkill(homeDir);
+    fs.writeFileSync(
+      configPath,
+      `${JSON.stringify(
+        { mcpServers: { docs: { type: "stdio", command: "user-docs" } } },
+        null,
+        2,
+      )}\n`,
+    );
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({
+        resolveMcpServerConflict: async () => ({ action: "use-bundle" }),
+      }),
+    });
+    fs.unlinkSync(configPath);
+
+    // When MCP removal fails and a later apply retries the cleanup
+    const removed = await runWithoutConsoleWarnings(() =>
+      run(["remove", BUNDLE, "--include", "mcp", "-y"], {
+        homeDir,
+        cwd,
+        prompts: createPromptClientStub(),
+      }),
+    );
+    expect(removed).toContain("retry");
+    const pendingStatus = await run(["status", "--json"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    expect(pendingStatus).not.toContain("user-docs");
+    fs.writeFileSync(configPath, '{"mcpServers":{}}');
+    await run(["apply", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+
+    // Then the user's original server is restored and the skill remains
+    expect(readMcpServers(configPath)).toEqual({
+      docs: { type: "stdio", command: "user-docs" },
+    });
+    expect(fs.existsSync(path.join(cwd, ".claude/skills/guide/SKILL.md"))).toBe(
+      true,
+    );
   });
 
   it("refuses to merge into an MCP configuration that is not valid JSON", async () => {
@@ -1059,6 +1799,339 @@ describe("skul add with an Agent Plugins mcp.json", () => {
 
     // And Git still reports a clean worktree
     expect(runGit(cwd, ["status", "--porcelain"]).trim()).toBe("");
+  });
+
+  it("resolves a collision with a committed MCP server", async () => {
+    // Given a committed MCP config that already declares the bundle's server
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir, {
+      mcpServers: { docs: { type: "stdio", command: "docs-server" } },
+    });
+    const committed = `${JSON.stringify(
+      { mcpServers: { docs: { type: "stdio", command: "user-docs" } } },
+      null,
+      2,
+    )}\n`;
+    fs.writeFileSync(path.join(cwd, ".mcp.json"), committed);
+    runGit(cwd, ["add", ".mcp.json"]);
+    runGit(cwd, ["commit", "-m", "add mcp config"]);
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "use-bundle" as const,
+    }));
+
+    // When the bundle takes over the committed server
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the prompt resolves the collision and the shadow stays clean
+    expect(resolveMcpServerConflict).toHaveBeenCalledWith({
+      serverName: "docs",
+      configPath: ".mcp.json",
+    });
+    expect(readMcpServers(path.join(cwd, ".mcp.json")).docs).toMatchObject({
+      command: "docs-server",
+    });
+    expect(runGit(cwd, ["status", "--porcelain"]).trim()).toBe("");
+
+    // And removal restores the committed server
+    await run(["remove", BUNDLE, "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    expect(fs.readFileSync(path.join(cwd, ".mcp.json"), "utf8")).toBe(
+      committed,
+    );
+  });
+
+  it("keeps a committed MCP server when the user chooses to keep it", async () => {
+    // Given a committed MCP config that already declares the bundle's server
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir, {
+      mcpServers: { docs: { type: "stdio", command: "docs-server" } },
+    });
+    const committed =
+      '{"mcpServers":{"docs":{"type":"stdio","command":"user-docs"}}}\n';
+    fs.writeFileSync(path.join(cwd, ".mcp.json"), committed);
+    runGit(cwd, ["add", ".mcp.json"]);
+    runGit(cwd, ["commit", "-m", "add mcp config"]);
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "keep-existing" as const,
+    }));
+
+    // When the bundle skips its colliding server
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the committed server, formatting, and clean worktree are preserved
+    expect(resolveMcpServerConflict).toHaveBeenCalledWith({
+      serverName: "docs",
+      configPath: ".mcp.json",
+    });
+    expect(readMcpServers(path.join(cwd, ".mcp.json")).docs).toMatchObject({
+      command: "user-docs",
+    });
+    expect(fs.readFileSync(path.join(cwd, ".mcp.json"), "utf8")).toBe(
+      committed,
+    );
+    expect(runGit(cwd, ["status", "--porcelain"]).trim()).toBe("");
+  });
+
+  it("keeps committed MCP servers when a tracked refresh chooses keep-existing", async () => {
+    // Given a materialized bundle whose MCP config was later committed
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundleWithSkill(homeDir);
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    const configPath = path.join(cwd, ".mcp.json");
+    const committed = fs.readFileSync(configPath, "utf8");
+    runGit(cwd, ["add", "-f", ".mcp.json"]);
+    runGit(cwd, ["commit", "-m", "commit mcp config"]);
+    writeBundleFile(
+      homeDir,
+      SOURCE,
+      BUNDLE,
+      ".claude/skills/guide/SKILL.md",
+      "# guide updated\n",
+    );
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "keep-existing" as const,
+    }));
+
+    // When the bundle refreshes and the user keeps both committed servers
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the committed file stays untouched and the worktree stays clean
+    expect(resolveMcpServerConflict).toHaveBeenCalledTimes(2);
+    expect(fs.readFileSync(configPath, "utf8")).toBe(committed);
+    expect(runGit(cwd, ["status", "--porcelain"]).trim()).toBe("");
+  });
+
+  it("refuses a tracked overlay over another bundle's materialized MCP config", async () => {
+    // Given bundle a materialized an untracked config that was later committed
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    const configPath = path.join(cwd, ".mcp.json");
+    fs.writeFileSync(
+      configPath,
+      `${JSON.stringify(
+        { mcpServers: { mine: { command: "m" } } },
+        null,
+        2,
+      )}\n`,
+    );
+    writeMcpBundle(homeDir);
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    runGit(cwd, ["add", "-f", ".mcp.json"]);
+    runGit(cwd, ["commit", "-m", "commit materialized config"]);
+    writeBundleFile(
+      homeDir,
+      SOURCE,
+      "other",
+      "mcp.json",
+      JSON.stringify({
+        mcpServers: { docs: { type: "stdio", command: "other" } },
+      }),
+    );
+
+    // When another bundle attempts to shadow the same committed file
+    await expect(
+      run(["add", SOURCE, "other", "--agent", "claude-code", "-y"], {
+        homeDir,
+        cwd,
+        prompts: createPromptClientStub(),
+      }),
+    ).rejects.toThrowError(
+      /Cannot shadow the tracked file \.mcp\.json for other because it is already managed by mcp-bundle/,
+    );
+
+    // Then the original materialized server remains intact
+    expect(readMcpServers(configPath).docs).toMatchObject({
+      command: "docs-server",
+    });
+  });
+
+  it("installs a tracked MCP bundle's other items when all servers are kept", async () => {
+    // Given bundle a materialized and committed the shared MCP config
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir);
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    runGit(cwd, ["add", "-f", ".mcp.json"]);
+    runGit(cwd, ["commit", "-m", "commit materialized config"]);
+    writeManifest(homeDir, SOURCE, "other", {
+      name: "other",
+      tools: {
+        "claude-code": {
+          skills: { path: ".claude/skills" },
+          mcp: { path: "mcp.json" },
+        },
+      },
+    });
+    writeBundleFile(
+      homeDir,
+      SOURCE,
+      "other",
+      "mcp.json",
+      JSON.stringify({
+        mcpServers: { docs: { type: "stdio", command: "other" } },
+      }),
+    );
+    writeBundleFile(
+      homeDir,
+      SOURCE,
+      "other",
+      ".claude/skills/guide/SKILL.md",
+      "# guide\n",
+    );
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "keep-existing" as const,
+    }));
+
+    // When the second bundle keeps the existing server
+    await run(["add", SOURCE, "other", "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the file is untouched and the skill is installed
+    expect(resolveMcpServerConflict).toHaveBeenCalledWith({
+      serverName: "docs",
+      configPath: ".mcp.json",
+    });
+    expect(readMcpServers(path.join(cwd, ".mcp.json")).docs).toMatchObject({
+      command: "docs-server",
+    });
+    expect(fs.existsSync(path.join(cwd, ".claude/skills/guide/SKILL.md"))).toBe(
+      true,
+    );
+  });
+
+  it("reports a resolved tracked Codex collision as active", async () => {
+    // Given a committed Codex config declaring the bundle's server
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir, {
+      mcpServers: { docs: { type: "stdio", command: "docs-server" } },
+    });
+    const committed = '[mcp_servers.docs]\ncommand = "user-docs"\n';
+    fs.mkdirSync(path.join(cwd, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, ".codex", "config.toml"), committed);
+    runGit(cwd, ["add", ".codex/config.toml"]);
+    runGit(cwd, ["commit", "-m", "add codex config"]);
+
+    // When the bundle takes over the committed server
+    await run(["add", SOURCE, BUNDLE, "--agent", "codex"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({
+        resolveMcpServerConflict: async () => ({ action: "use-bundle" }),
+      }),
+    });
+
+    // Then the shadow is applied and status reports it as active and fresh
+    expect(
+      fs.readFileSync(path.join(cwd, ".codex", "config.toml"), "utf8"),
+    ).toContain('command = "docs-server"');
+    const status = JSON.parse(
+      await run(["status", "--json"], {
+        homeDir,
+        cwd,
+        prompts: createPromptClientStub(),
+      }),
+    ) as {
+      worktree: {
+        shadowed_files: Record<
+          string,
+          { overlays: Array<{ active: boolean; overlay_fresh: boolean }> }
+        >;
+      };
+    };
+    expect(
+      status.worktree.shadowed_files[".codex/config.toml"]?.overlays,
+    ).toEqual([expect.objectContaining({ active: true, overlay_fresh: true })]);
+    expect(runGit(cwd, ["status", "--porcelain"]).trim()).toBe("");
+  });
+
+  it("refuses duplicate tracked overlays before prompting when HEAD also declares the server", async () => {
+    // Given one bundle shadows committed docs and a second declares docs too
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    fs.writeFileSync(
+      path.join(cwd, ".mcp.json"),
+      `${JSON.stringify(
+        { mcpServers: { docs: { type: "stdio", command: "user-docs" } } },
+        null,
+        2,
+      )}\n`,
+    );
+    runGit(cwd, ["add", ".mcp.json"]);
+    runGit(cwd, ["commit", "-m", "add mcp config"]);
+    for (const bundle of ["one", "two"]) {
+      writeBundleFile(
+        homeDir,
+        SOURCE,
+        bundle,
+        "mcp.json",
+        JSON.stringify({
+          mcpServers: {
+            docs: { type: "stdio", command: bundle },
+          },
+        }),
+      );
+    }
+    await run(["add", SOURCE, "one", "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({
+        resolveMcpServerConflict: async () => ({ action: "use-bundle" }),
+      }),
+    });
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "use-bundle" as const,
+    }));
+
+    // When the second bundle is added
+    await expect(
+      run(["add", SOURCE, "two", "--agent", "claude-code"], {
+        homeDir,
+        cwd,
+        prompts: createPromptClientStub({ resolveMcpServerConflict }),
+      }),
+    ).rejects.toThrowError(
+      /MCP server "docs" is declared by both one and two in \.mcp\.json/,
+    );
+
+    // Then no conflicting prompt was shown and the first bundle stays applied
+    expect(resolveMcpServerConflict).not.toHaveBeenCalled();
+    expect(readMcpServers(path.join(cwd, ".mcp.json")).docs).toMatchObject({
+      command: "one",
+    });
   });
 
   it("merges a second bundle into a tracked MCP configuration another bundle already shadows", async () => {
@@ -1787,6 +2860,49 @@ describe("skul add with an Agent Plugins mcp.json", () => {
     expect(
       Object.keys(readMcpServers(path.join(homeDir, ".claude.json"))).sort(),
     ).toEqual(["mine", "remote"]);
+  });
+
+  it("restores a displaced global server when the global bundle is removed", async () => {
+    // Given a global user config that already declares the "docs" server
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir);
+    const original = {
+      mcpServers: { docs: { type: "stdio", command: "user-docs" } },
+    };
+    fs.writeFileSync(
+      path.join(homeDir, ".claude.json"),
+      `${JSON.stringify(original, null, 2)}\n`,
+    );
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "use-bundle" as const,
+    }));
+
+    // When the global bundle takes over the server
+    await run(["add", SOURCE, BUNDLE, "--global", "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the bundle's server is written
+    expect(resolveMcpServerConflict).toHaveBeenCalledWith({
+      serverName: "docs",
+      configPath: ".claude.json",
+    });
+    expect(
+      readMcpServers(path.join(homeDir, ".claude.json")).docs,
+    ).toMatchObject({ command: "docs-server" });
+
+    // And removal restores the displaced global server
+    await run(["remove", BUNDLE, "--global", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    expect(
+      JSON.parse(fs.readFileSync(path.join(homeDir, ".claude.json"), "utf8")),
+    ).toEqual(original);
   });
 
   it("subtracts a global bundle's servers from the user's own file on remove --all", async () => {
