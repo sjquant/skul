@@ -192,6 +192,7 @@ export function previewMaterializeBundleWriteTargets(
         sourcePath: target.path,
         toolName: toolName as ToolName,
         targetName: targetName as ToolTargetName,
+        repoRoot: options.repoRoot,
         itemSelectors: options.itemSelectors,
         pathLayout,
         disableModelInvocation: options.disableModelInvocation,
@@ -553,9 +554,8 @@ function assertRepoRelativeWritePath(repoRelPath: string): void {
     segments.some(
       (segment) =>
         segment === "" ||
-        segment === "." ||
-        segment === ".." ||
-        segment.includes("\\"),
+        segment.includes("\\") ||
+        segment !== segment.replace(/[. ]+$/g, ""),
     )
   ) {
     throw new Error(`Refusing to write outside the repository: ${repoRelPath}`);
@@ -683,14 +683,13 @@ export function resolveMcpRepoRelPath(options: {
   const destinationPath = (
     options.pathLayout ?? PROJECT_TOOL_MATERIALIZATION_LAYOUT
   ).resolveToolTargetPath(options.toolName, "mcp", options.repoRoot);
-  const repoRelPath = destinationPath
-    ? path.relative(options.repoRoot, destinationPath).split(path.sep).join("/")
-    : null;
 
-  if (repoRelPath) {
-    assertRepoRelativeWritePath(repoRelPath);
+  if (destinationPath === null) {
+    return null;
   }
 
+  const repoRelPath = repoRelPathOf(options.repoRoot, destinationPath);
+  assertRepoRelativeWritePath(repoRelPath);
   return repoRelPath;
 }
 
@@ -1493,6 +1492,8 @@ async function planFileCopy(options: {
     | undefined;
 }): Promise<void> {
   assertBundleTargetFile(options.sourcePath, options.sourcePath);
+  const repoRelPath = repoRelPathOf(options.repoRoot, options.destinationPath);
+  assertRepoRelativeWritePath(repoRelPath);
   const symlinkAction = await planSymlinkConflict(
     options.repoRoot,
     options.destinationPath,
@@ -1508,7 +1509,6 @@ async function planFileCopy(options: {
     repoRoot: options.repoRoot,
     resolveFileConflict: options.resolveFileConflict,
   });
-  const repoRelPath = repoRelPathOf(options.repoRoot, options.destinationPath);
 
   planOwnedParentDirectories(
     path.dirname(options.destinationPath),
@@ -1715,15 +1715,16 @@ async function planCanonicalTarget(options: {
   resolvedBundleItemRefs?: ReadonlyMap<string, ResolvedBundleItemRef>;
 }): Promise<void> {
   const reservedDestinations = new Set<string>();
-  const targetRoot = resolveDirectoryTargetRoot({
-    pathLayout: options.pathLayout,
-    toolName: options.toolName,
-    targetName: options.targetName,
-    repoRoot: options.repoRoot,
-  });
 
   for (const item of listCanonicalTargetItems(options)) {
     const translated = translateCanonicalTargetItem({ ...options, item });
+    const targetRoot = resolveTranslatedTargetRoot({
+      translated,
+      pathLayout: options.pathLayout,
+      toolName: options.toolName,
+      targetName: options.targetName,
+      repoRoot: options.repoRoot,
+    });
     const itemResolveFileConflict =
       options.targetName === "skills"
         ? createTranslatedItemConflictResolver({
@@ -1755,6 +1756,44 @@ async function planCanonicalTarget(options: {
       });
     }
   }
+}
+
+function resolveTranslatedTargetRoot(options: {
+  translated: Record<string, string>;
+  pathLayout: ToolMaterializationLayout;
+  toolName: ToolName;
+  targetName: ToolTargetName;
+  repoRoot: string;
+}): string {
+  const declaredRoot = resolveDirectoryTargetRoot(options);
+  const remappedPaths = Object.keys(options.translated).map((origRelPath) =>
+    remapTranslatedRepoRelPath(
+      options.pathLayout,
+      options.toolName,
+      origRelPath,
+    ),
+  );
+
+  if (
+    remappedPaths.some((filePath) => filePath.startsWith(`${declaredRoot}/`))
+  ) {
+    return declaredRoot;
+  }
+
+  if (
+    options.toolName === "opencode" &&
+    options.targetName === "skills" &&
+    Object.keys(options.translated).some((filePath) =>
+      filePath.startsWith(".opencode/commands/"),
+    )
+  ) {
+    return resolveDirectoryTargetRoot({
+      ...options,
+      targetName: "commands",
+    });
+  }
+
+  return declaredRoot;
 }
 
 function listCanonicalTargetItems(options: {
@@ -1976,12 +2015,14 @@ function previewCanonicalTargetWriteTargets(options: {
   sourcePath: string;
   toolName: ToolName;
   targetName: ToolTargetName;
+  repoRoot: string;
   itemSelectors?: BundleItemSelector[];
   pathLayout: ToolMaterializationLayout;
   disableModelInvocation?: boolean;
   resolvedBundleItemRefs?: ReadonlyMap<string, ResolvedBundleItemRef>;
 }): string[] {
   const writeTargets: string[] = [];
+  resolveDirectoryTargetRoot(options);
 
   for (const item of listCanonicalTargetItems(options)) {
     const translated = translateCanonicalTargetItem({ ...options, item });
@@ -2034,7 +2075,9 @@ function resolveDirectoryTargetRoot(options: {
     );
   }
 
-  return path.relative(options.repoRoot, targetPath).split(path.sep).join("/");
+  const repoRelPath = repoRelPathOf(options.repoRoot, targetPath);
+  assertRepoRelativeWritePath(repoRelPath);
+  return repoRelPath;
 }
 
 /**
