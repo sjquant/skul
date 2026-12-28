@@ -9,7 +9,10 @@ import {
   materializeBundle,
   previewMaterializeBundleWriteTargets,
 } from "./bundle-materialization";
-import type { ToolName } from "./tool-mapping";
+import {
+  PROJECT_TOOL_MATERIALIZATION_LAYOUT,
+  type ToolName,
+} from "./tool-mapping";
 import {
   formatExpectedRootInstructionDocument,
   formatRootInstructionBundleBlock,
@@ -720,12 +723,23 @@ describe("materializeBundle", () => {
     expect(capturedConflictPath).toBe("react");
   });
 
-  it("asks once for a conflicting skill directory with nested files", async () => {
+  it.each([
+    [
+      "insane-search",
+      "insane-search",
+      "---\nname: insane-search\ndescription: Search fast\n---\nSearch fast.\n",
+    ],
+    [
+      "ghosts-reframe",
+      "reframe",
+      "---\nname: ghosts:reframe\ndescription: Reframe\n---\nReframe.\n",
+    ],
+  ])("asks once for a conflicting %s skill directory with nested files", async (directoryName, bundleFolder, skillContent) => {
     // Given
     const repoRoot = createTempDir("skul-repo-");
     const bundleDir = createTempDir("skul-bundle-");
     writeFile(
-      path.join(repoRoot, ".agents", "skills", "insane-search", "SKILL.md"),
+      path.join(repoRoot, ".agents", "skills", directoryName, "SKILL.md"),
       "user skill\n",
     );
     writeFile(
@@ -733,18 +747,18 @@ describe("materializeBundle", () => {
         repoRoot,
         ".agents",
         "skills",
-        "insane-search",
+        directoryName,
         "references",
         "jina.md",
       ),
       "user ref\n",
     );
     writeFile(
-      path.join(bundleDir, "skills", "insane-search", "SKILL.md"),
-      "---\nname: insane-search\ndescription: Search fast\n---\nSearch fast.\n",
+      path.join(bundleDir, "skills", bundleFolder, "SKILL.md"),
+      skillContent,
     );
     writeFile(
-      path.join(bundleDir, "skills", "insane-search", "references", "jina.md"),
+      path.join(bundleDir, "skills", bundleFolder, "references", "jina.md"),
       "# jina\n",
     );
     const resolveFileConflict = vi
@@ -763,28 +777,611 @@ describe("materializeBundle", () => {
 
     // Then
     expect(resolveFileConflict).toHaveBeenCalledTimes(1);
-    expect(resolveFileConflict).toHaveBeenCalledWith("insane-search");
+    expect(resolveFileConflict).toHaveBeenCalledWith(directoryName);
     expect(
       fs.readFileSync(
-        path.join(repoRoot, ".agents", "skills", "insane-search", "SKILL.md"),
+        path.join(repoRoot, ".agents", "skills", directoryName, "SKILL.md"),
         "utf8",
       ),
-    ).toBe(
-      "---\nname: insane-search\ndescription: Search fast\n---\nSearch fast.\n",
-    );
+    ).toBe(skillContent);
     expect(
       fs.readFileSync(
         path.join(
           repoRoot,
           ".agents",
           "skills",
-          "insane-search",
+          directoryName,
           "references",
           "jina.md",
         ),
         "utf8",
       ),
     ).toBe("# jina\n");
+  });
+
+  it.each([
+    ["a POSIX absolute path", "/escape/AGENTS.md"],
+    ["a Windows absolute path", "C:/escape/AGENTS.md"],
+    ["a parent traversal", "../escape/AGENTS.md"],
+    ["a dot segment", "skills/./escape.md"],
+    ["an empty segment", "skills//escape.md"],
+    ["a backslash segment", "skills\\escape.md"],
+    ["a trailing space segment", "skills/.. /escape.md"],
+    ["a trailing dots segment", "skills/.. ./escape.md"],
+  ])("rejects %s in preview and materialization", async (_label, badPath) => {
+    // Given a layout that remaps translated output outside the repo
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(bundleDir, "skills", "react", "SKILL.md"),
+      "---\nname: react\ndescription: React\n---\n",
+    );
+    const manifest: BundleManifest = {
+      tools: { codex: { skills: { path: "skills" } } },
+    };
+    const pathLayout = {
+      ...PROJECT_TOOL_MATERIALIZATION_LAYOUT,
+      remapRepoRelPath: () => badPath,
+    };
+
+    // When / Then preview and materialization both reject before writing
+    expect(() =>
+      previewMaterializeBundleWriteTargets({
+        repoRoot,
+        bundleDir,
+        manifest,
+        pathLayout,
+      }),
+    ).toThrow(/Refusing to write outside the repository/);
+    await expect(
+      materializeBundle({
+        repoRoot,
+        bundleDir,
+        manifest,
+        pathLayout,
+      }),
+    ).rejects.toThrow(/Refusing to write outside the repository/);
+  });
+
+  it.each([
+    ["case-only", "a:b", "a-B", /Conflict detected: \.agents\/skills\/a-B/],
+    ["exact-path", "a:b", "a-b", /Conflict detected: \.agents\/skills\/a-b/],
+  ])("rejects skill outputs with %s collisions", async (_label, firstName, secondName, errorPattern) => {
+    // Given two skills whose names sanitize to colliding paths
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(bundleDir, "skills", "one", "SKILL.md"),
+      `---\nname: '${firstName}'\ndescription: First\n---\n`,
+    );
+    writeFile(
+      path.join(bundleDir, "skills", "two", "SKILL.md"),
+      `---\nname: '${secondName}'\ndescription: Second\n---\n`,
+    );
+    const manifest: BundleManifest = {
+      tools: { codex: { skills: { path: "skills" } } },
+    };
+
+    // When / Then preview and materialization both reject before writing
+    expect(() =>
+      previewMaterializeBundleWriteTargets({
+        repoRoot,
+        bundleDir,
+        manifest,
+      }),
+    ).toThrow(errorPattern);
+    await expect(
+      materializeBundle({ repoRoot, bundleDir, manifest }),
+    ).rejects.toThrow(errorPattern);
+    expect(fs.existsSync(path.join(repoRoot, ".agents"))).toBe(false);
+  });
+
+  it("rejects a manual-only skill and command sharing one OpenCode path", async () => {
+    // Given an OpenCode skill and command that emit the same command file
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(bundleDir, "skills", "reframe", "SKILL.md"),
+      "---\nname: reframe\ndescription: Reframe\ndisable-model-invocation: true\n---\nReframe.\n",
+    );
+    writeFile(
+      path.join(bundleDir, "commands", "reframe.md"),
+      "---\ndescription: Run\n---\nRun.\n",
+    );
+    const manifest: BundleManifest = {
+      tools: {
+        opencode: {
+          skills: { path: "skills" },
+          commands: { path: "commands" },
+        },
+      },
+    };
+
+    // When / Then preview and materialization both reject before writing
+    expect(() =>
+      previewMaterializeBundleWriteTargets({ repoRoot, bundleDir, manifest }),
+    ).toThrow(/Conflict detected: \.opencode\/commands\/reframe\.md/);
+    await expect(
+      materializeBundle({ repoRoot, bundleDir, manifest }),
+    ).rejects.toThrow(/Conflict detected: \.opencode\/commands\/reframe\.md/);
+    expect(fs.existsSync(path.join(repoRoot, ".opencode"))).toBe(false);
+  });
+
+  it("rejects a remapped root instruction outside its declared target", async () => {
+    // Given a layout remapping codex AGENTS.md into docs/
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(path.join(bundleDir, "AGENTS.md"), "# agent\n");
+    const manifest: BundleManifest = {
+      tools: { codex: { root_instruction: { path: "AGENTS.md" } } },
+    };
+    const pathLayout = {
+      ...PROJECT_TOOL_MATERIALIZATION_LAYOUT,
+      remapRepoRelPath: (_toolName: string, repoRelPath: string) =>
+        `docs/${repoRelPath}`,
+    };
+
+    // When / Then preview and materialization both reject before writing
+    expect(() =>
+      previewMaterializeBundleWriteTargets({
+        repoRoot,
+        bundleDir,
+        manifest,
+        pathLayout,
+      }),
+    ).toThrow(/Cannot write root instruction outside AGENTS\.md/);
+    await expect(
+      materializeBundle({ repoRoot, bundleDir, manifest, pathLayout }),
+    ).rejects.toThrow(/Cannot write root instruction outside AGENTS\.md/);
+    expect(fs.existsSync(path.join(repoRoot, "docs"))).toBe(false);
+  });
+
+  it("rejects case-variant sibling skill directories", async () => {
+    // Given a local skill foo and a referenced skill Foo
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    const externalSkillDir = createTempDir("skul-external-skill-");
+    writeFile(path.join(bundleDir, ".claude", "skills", "foo", "a.txt"), "a\n");
+    writeFile(path.join(externalSkillDir, "b.txt"), "b\n");
+    const manifest: BundleManifest = {
+      tools: { "claude-code": { skills: { path: ".claude/skills" } } },
+    };
+    const resolvedBundleItemRefs = new Map([
+      ["skills/Foo", { path: externalSkillDir }],
+    ]);
+
+    // When / Then preview and materialization both reject before writing
+    expect(() =>
+      previewMaterializeBundleWriteTargets({
+        repoRoot,
+        bundleDir,
+        manifest,
+        resolvedBundleItemRefs,
+      }),
+    ).toThrow(/Case-insensitive path conflict detected/);
+    await expect(
+      materializeBundle({
+        repoRoot,
+        bundleDir,
+        manifest,
+        resolvedBundleItemRefs,
+      }),
+    ).rejects.toThrow(/Case-insensitive path conflict detected/);
+    expect(fs.existsSync(path.join(repoRoot, ".claude"))).toBe(false);
+  });
+
+  it("ignores an invalid unused command root for a normal skill", async () => {
+    // Given a layout whose skills root is valid but commands root is outside
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(bundleDir, "skills", "react", "SKILL.md"),
+      "---\nname: react\ndescription: React\n---\n",
+    );
+    const manifest: BundleManifest = {
+      tools: { codex: { skills: { path: "skills" } } },
+    };
+    const roots = new Map<string, string>([
+      ["skills", path.join(repoRoot, ".agents", "skills")],
+      ["commands", path.join(repoRoot, "..", "outside-commands")],
+    ]);
+    const pathLayout = {
+      ...PROJECT_TOOL_MATERIALIZATION_LAYOUT,
+      resolveToolTargetPath: (
+        _toolName: string,
+        targetName: Parameters<
+          typeof PROJECT_TOOL_MATERIALIZATION_LAYOUT.resolveToolTargetPath
+        >[1],
+      ) => roots.get(targetName) as string,
+    };
+
+    // When / Then both preview and materialization succeed
+    expect(
+      previewMaterializeBundleWriteTargets({
+        repoRoot,
+        bundleDir,
+        manifest,
+        pathLayout,
+      }),
+    ).toEqual([".agents/skills/react/SKILL.md"]);
+    await materializeBundle({ repoRoot, bundleDir, manifest, pathLayout });
+    expect(
+      fs.readFileSync(
+        path.join(repoRoot, ".agents", "skills", "react", "SKILL.md"),
+        "utf8",
+      ),
+    ).toContain("name: react");
+  });
+
+  it("rejects a safe remap outside the selected target root", async () => {
+    // Given a layout remapping the canonical skill into another directory
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(bundleDir, "skills", "react", "SKILL.md"),
+      "---\nname: react\ndescription: React\n---\n",
+    );
+    const manifest: BundleManifest = {
+      tools: { codex: { skills: { path: "skills" } } },
+    };
+    const pathLayout = {
+      ...PROJECT_TOOL_MATERIALIZATION_LAYOUT,
+      remapRepoRelPath: () => "docs/SKILL.md",
+    };
+
+    // When / Then preview and materialization both reject before writing
+    expect(() =>
+      previewMaterializeBundleWriteTargets({
+        repoRoot,
+        bundleDir,
+        manifest,
+        pathLayout,
+      }),
+    ).toThrow(/Cannot resolve a codex target directory/);
+    await expect(
+      materializeBundle({ repoRoot, bundleDir, manifest, pathLayout }),
+    ).rejects.toThrow(/Cannot resolve a codex target directory/);
+    expect(fs.existsSync(path.join(repoRoot, "docs"))).toBe(false);
+  });
+
+  it("rejects an MCP layout resolving outside the repository", async () => {
+    // Given a layout that places MCP configuration above the repository
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(bundleDir, "mcp.json"),
+      JSON.stringify({
+        mcpServers: { docs: { type: "stdio", command: "docs-server" } },
+      }),
+    );
+    const manifest: BundleManifest = {
+      tools: { "claude-code": { mcp: { path: "mcp.json" } } },
+    };
+    const outsidePath = path.join(
+      repoRoot,
+      "..",
+      `${path.basename(repoRoot)}-outside.json`,
+    );
+    const pathLayout = {
+      ...PROJECT_TOOL_MATERIALIZATION_LAYOUT,
+      resolveToolTargetPath: (
+        _toolName: string,
+        _targetName: Parameters<
+          typeof PROJECT_TOOL_MATERIALIZATION_LAYOUT.resolveToolTargetPath
+        >[1],
+        _rootDir: string,
+      ) => outsidePath,
+    };
+
+    // When / Then preview and materialization both reject before writing
+    expect(() =>
+      previewMaterializeBundleWriteTargets({
+        repoRoot,
+        bundleDir,
+        manifest,
+        pathLayout,
+      }),
+    ).toThrow(/Refusing to write outside the repository/);
+    await expect(
+      materializeBundle({ repoRoot, bundleDir, manifest, pathLayout }),
+    ).rejects.toThrow(/Refusing to write outside the repository/);
+    expect(fs.existsSync(outsidePath)).toBe(false);
+  });
+
+  it("rejects a native layout resolving outside the repository", async () => {
+    // Given a layout that places native skills above the repository
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(bundleDir, ".claude", "skills", "react", "SKILL.md"),
+      "# react\n",
+    );
+    const manifest: BundleManifest = {
+      tools: { "claude-code": { skills: { path: ".claude/skills" } } },
+    };
+    const outsidePath = path.join(
+      repoRoot,
+      "..",
+      `${path.basename(repoRoot)}-outside-skills`,
+    );
+    const pathLayout = {
+      ...PROJECT_TOOL_MATERIALIZATION_LAYOUT,
+      resolveToolTargetPath: (
+        _toolName: string,
+        _targetName: Parameters<
+          typeof PROJECT_TOOL_MATERIALIZATION_LAYOUT.resolveToolTargetPath
+        >[1],
+        _rootDir: string,
+      ) => outsidePath,
+    };
+
+    // When / Then preview and materialization both reject before writing
+    expect(() =>
+      previewMaterializeBundleWriteTargets({
+        repoRoot,
+        bundleDir,
+        manifest,
+        pathLayout,
+      }),
+    ).toThrow(/Refusing to write outside the repository/);
+    await expect(
+      materializeBundle({ repoRoot, bundleDir, manifest, pathLayout }),
+    ).rejects.toThrow(/Refusing to write outside the repository/);
+    expect(fs.existsSync(outsidePath)).toBe(false);
+  });
+
+  it("rejects a canonical layout resolving outside the repository", async () => {
+    // Given a layout that places canonical skills above the repository
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(bundleDir, "skills", "react", "SKILL.md"),
+      "---\nname: react\ndescription: React\n---\n",
+    );
+    const manifest: BundleManifest = {
+      tools: { codex: { skills: { path: "skills" } } },
+    };
+    const outsidePath = path.join(
+      repoRoot,
+      "..",
+      `${path.basename(repoRoot)}-outside-skills`,
+    );
+    const pathLayout = {
+      ...PROJECT_TOOL_MATERIALIZATION_LAYOUT,
+      resolveToolTargetPath: (
+        _toolName: string,
+        _targetName: Parameters<
+          typeof PROJECT_TOOL_MATERIALIZATION_LAYOUT.resolveToolTargetPath
+        >[1],
+        _rootDir: string,
+      ) => outsidePath,
+    };
+
+    // When / Then preview and materialization both reject before writing
+    expect(() =>
+      previewMaterializeBundleWriteTargets({
+        repoRoot,
+        bundleDir,
+        manifest,
+        pathLayout,
+      }),
+    ).toThrow(/Refusing to write outside the repository/);
+    await expect(
+      materializeBundle({ repoRoot, bundleDir, manifest, pathLayout }),
+    ).rejects.toThrow(/Refusing to write outside the repository/);
+    expect(fs.existsSync(outsidePath)).toBe(false);
+  });
+
+  it("rejects an MCP layout resolving to the repository root", async () => {
+    // Given a layout that resolves the MCP target to the repository root
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(bundleDir, "mcp.json"),
+      JSON.stringify({
+        mcpServers: { docs: { type: "stdio", command: "docs-server" } },
+      }),
+    );
+    const manifest: BundleManifest = {
+      tools: { "claude-code": { mcp: { path: "mcp.json" } } },
+    };
+    const pathLayout = {
+      ...PROJECT_TOOL_MATERIALIZATION_LAYOUT,
+      resolveToolTargetPath: (
+        _toolName: string,
+        _targetName: Parameters<
+          typeof PROJECT_TOOL_MATERIALIZATION_LAYOUT.resolveToolTargetPath
+        >[1],
+        rootDir: string,
+      ) => rootDir,
+    };
+
+    // When / Then preview and materialization both reject before writing
+    expect(() =>
+      previewMaterializeBundleWriteTargets({
+        repoRoot,
+        bundleDir,
+        manifest,
+        pathLayout,
+      }),
+    ).toThrow(/Refusing to write outside the repository/);
+    await expect(
+      materializeBundle({ repoRoot, bundleDir, manifest, pathLayout }),
+    ).rejects.toThrow(/Refusing to write outside the repository/);
+  });
+
+  it("prompts with the command path for a manual-only OpenCode skill conflict", async () => {
+    // Given an existing OpenCode command matching a manual-only skill name
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(repoRoot, ".opencode", "commands", "ghosts-reframe.md"),
+      "user command\n",
+    );
+    writeFile(
+      path.join(bundleDir, "skills", "reframe", "SKILL.md"),
+      "---\nname: ghosts:reframe\ndescription: Reframe\n---\nReframe.\n",
+    );
+    const resolveFileConflict = vi
+      .fn()
+      .mockResolvedValue({ action: "overwrite" });
+
+    // When
+    await materializeBundle({
+      repoRoot,
+      bundleDir,
+      manifest: {
+        tools: { opencode: { skills: { path: "skills" } } },
+      },
+      disableModelInvocation: true,
+      resolveFileConflict,
+    });
+
+    // Then
+    expect(resolveFileConflict).toHaveBeenCalledTimes(1);
+    expect(resolveFileConflict).toHaveBeenCalledWith("ghosts-reframe.md");
+    expect(
+      fs.readFileSync(
+        path.join(repoRoot, ".opencode", "commands", "ghosts-reframe.md"),
+        "utf8",
+      ),
+    ).toContain("Reframe.");
+  });
+
+  it.each([
+    "notes:1.txt",
+    "notes?.txt",
+    "con.txt",
+  ])("rejects unsafe nested native filename %s in preview and materialization", async (unsafeName) => {
+    // Given a native skill directory with an unsafe nested filename
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(bundleDir, ".claude", "skills", "react", "SKILL.md"),
+      "# react\n",
+    );
+    writeFile(
+      path.join(bundleDir, ".claude", "skills", "react", unsafeName),
+      "notes\n",
+    );
+    const manifest: BundleManifest = {
+      tools: { "claude-code": { skills: { path: ".claude/skills" } } },
+    };
+
+    // When / Then preview and materialization both reject before writing
+    expect(() =>
+      previewMaterializeBundleWriteTargets({
+        repoRoot,
+        bundleDir,
+        manifest,
+      }),
+    ).toThrow(/Refusing to write outside the repository/);
+    await expect(
+      materializeBundle({ repoRoot, bundleDir, manifest }),
+    ).rejects.toThrow(/Refusing to write outside the repository/);
+    expect(fs.existsSync(path.join(repoRoot, ".claude"))).toBe(false);
+  });
+
+  it("rejects an empty native directory with an unsafe name in preview and materialization", async () => {
+    // Given an empty native skill directory with a Windows-unsafe name
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    fs.mkdirSync(path.join(bundleDir, ".claude", "skills", "bad:name"), {
+      recursive: true,
+    });
+    const manifest: BundleManifest = {
+      tools: { "claude-code": { skills: { path: ".claude/skills" } } },
+    };
+
+    // When / Then preview and materialization both reject before writing
+    expect(() =>
+      previewMaterializeBundleWriteTargets({
+        repoRoot,
+        bundleDir,
+        manifest,
+      }),
+    ).toThrow(/Refusing to write outside the repository/);
+    await expect(
+      materializeBundle({ repoRoot, bundleDir, manifest }),
+    ).rejects.toThrow(/Refusing to write outside the repository/);
+    expect(fs.existsSync(path.join(repoRoot, ".claude"))).toBe(false);
+  });
+
+  it("uses only the translated command root for a manual-only native OpenCode skill", async () => {
+    // Given a native OpenCode skills target with a manual-only resolved skill
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    const externalSkillDir = createTempDir("skul-external-skill-");
+    writeFile(
+      path.join(externalSkillDir, "SKILL.md"),
+      [
+        "---",
+        "name: ghosts:reframe",
+        "description: Reframe a request",
+        "disable-model-invocation: true",
+        "---",
+        "",
+        "Reframe.",
+        "",
+      ].join("\n"),
+    );
+
+    // When
+    const result = await materializeBundle({
+      repoRoot,
+      bundleDir,
+      manifest: {
+        tools: { opencode: { skills: { path: ".opencode/skills" } } },
+      },
+      resolvedBundleItemRefs: new Map([
+        [
+          "skills/reframe",
+          {
+            path: externalSkillDir,
+            description: "Reframe a request",
+          },
+        ],
+      ]),
+    });
+
+    // Then only the command root is created and owned
+    expect(result.byTool.opencode!.files).toEqual([
+      ".opencode/commands/reframe.md",
+    ]);
+    expect(result.byTool.opencode!.directories).not.toContain(
+      ".opencode/skills",
+    );
+    expect(fs.existsSync(path.join(repoRoot, ".opencode", "skills"))).toBe(
+      false,
+    );
+  });
+
+  it("rejects a resolved native item selector that traverses", async () => {
+    // Given a native skills target and a resolved selector containing ".."
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    const externalSkillDir = createTempDir("skul-external-skill-");
+    writeFile(
+      path.join(externalSkillDir, "SKILL.md"),
+      "---\nname: react\ndescription: React\n---\n",
+    );
+
+    // When / Then materialization rejects before joining the selector
+    await expect(
+      materializeBundle({
+        repoRoot,
+        bundleDir,
+        manifest: {
+          tools: {
+            "claude-code": { skills: { path: ".claude/skills" } },
+          },
+        },
+        resolvedBundleItemRefs: new Map([
+          ["skills/..", { path: externalSkillDir }],
+        ]),
+      }),
+    ).rejects.toThrow(/Refusing to write outside the repository/);
+    expect(fs.existsSync(path.join(repoRoot, ".claude"))).toBe(false);
   });
 
   it("throws without calling the callback when the destination is already reserved by a prior file in the same run", async () => {
@@ -1321,6 +1918,45 @@ describe("materializeBundle – canonical skill source", () => {
         "utf8",
       ),
     ).toMatch(/allow_implicit_invocation:\s*false/);
+  });
+
+  it.each([
+    ["canonical", "skills"],
+    ["native", ".agents/skills"],
+  ])("shares one skill file across codex and antigravity from %s input", async (_label, sourceRoot) => {
+    // Given a skill bundle surfaced for both tools that share .agents/skills
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(bundleDir, sourceRoot, "react", "SKILL.md"),
+      "---\nname: react\ndescription: React patterns\n---\nBody.\n",
+    );
+    const manifest: BundleManifest = {
+      tools: {
+        codex: { skills: { path: sourceRoot } },
+        antigravity: { skills: { path: sourceRoot } },
+      },
+    };
+
+    // When previewed and materialized without a conflict resolver
+    expect(
+      previewMaterializeBundleWriteTargets({ repoRoot, bundleDir, manifest }),
+    ).toEqual([".agents/skills/react/SKILL.md"]);
+    const result = await materializeBundle({ repoRoot, bundleDir, manifest });
+
+    // Then both tools record ownership and the shared file is written once
+    expect(result.byTool.codex!.files).toEqual([
+      ".agents/skills/react/SKILL.md",
+    ]);
+    expect(result.byTool.antigravity!.files).toEqual([
+      ".agents/skills/react/SKILL.md",
+    ]);
+    expect(
+      fs.readFileSync(
+        path.join(repoRoot, ".agents/skills/react/SKILL.md"),
+        "utf8",
+      ),
+    ).toContain("React patterns");
   });
 
   it("translates a canonical skill to opencode as a skill file", async () => {

@@ -519,6 +519,189 @@ describe("translateSkill", () => {
     );
   });
 
+  it("uses a filesystem-safe directory for a namespaced skill name", () => {
+    // Given
+    const files = {
+      "SKILL.md": [
+        "---",
+        "name: ghosts:reframe",
+        "description: Reframe a request",
+        "---",
+        "",
+        "Body.",
+        "",
+      ].join("\n"),
+      "assets/context.md": "Additional context\n",
+    };
+
+    // When
+    const translated = translateSkill({
+      sourceTool: "claude",
+      targetTool: "claude",
+      files,
+    });
+
+    // Then
+    expect(translated).toEqual({
+      ".claude/skills/ghosts-reframe/SKILL.md": [
+        "---",
+        "name: ghosts:reframe",
+        "description: Reframe a request",
+        "---",
+        "Body.",
+        "",
+      ].join("\n"),
+      ".claude/skills/ghosts-reframe/assets/context.md": "Additional context\n",
+    });
+  });
+
+  it("keeps a manual-only OpenCode skill with path separators inside its command directory", () => {
+    // Given a skill name that tries to traverse out of the command directory
+    const files = {
+      "SKILL.md": [
+        "---",
+        "name: ../../../tmp/pwn",
+        "description: Reframe a request",
+        "disable-model-invocation: true",
+        "---",
+        "",
+        "Body.",
+        "",
+      ].join("\n"),
+    };
+
+    // When
+    const translated = translateSkill({
+      sourceTool: "claude",
+      targetTool: "opencode",
+      files,
+    });
+
+    // Then
+    expect(Object.keys(translated)).toEqual([
+      ".opencode/commands/..-..-..-tmp-pwn.md",
+    ]);
+  });
+
+  it("replaces filesystem-illegal characters in a skill directory", () => {
+    // Given
+    const files = {
+      "SKILL.md": [
+        "---",
+        "name: 'a<b>c:d/e\\f|g?h*i\"j'",
+        "description: Review a request",
+        "---",
+        "",
+        "Body.",
+        "",
+      ].join("\n"),
+    };
+
+    // When
+    const translated = translateSkill({
+      sourceTool: "claude",
+      targetTool: "claude",
+      files,
+    });
+
+    // Then
+    expect(Object.keys(translated)).toEqual([
+      ".claude/skills/a-b-c-d-e-f-g-h-i-j/SKILL.md",
+    ]);
+  });
+
+  it.each([
+    ["con", "_con"],
+    ["con.txt", "_con.txt"],
+    ["COM1.md", "_COM1.md"],
+    ["COM¹", "_COM¹"],
+    ["LPT².txt", "_LPT².txt"],
+  ])("sanitizes reserved device name %s in skill directories", (name, expected) => {
+    // Given
+    const files = {
+      "SKILL.md": [
+        "---",
+        `name: '${name}'`,
+        "description: Review a request",
+        "---",
+        "",
+        "Body.",
+        "",
+      ].join("\n"),
+    };
+
+    // When
+    const translated = translateSkill({
+      sourceTool: "claude",
+      targetTool: "codex",
+      files,
+    });
+
+    // Then
+    expect(Object.keys(translated)).toEqual([
+      `.agents/skills/${expected}/SKILL.md`,
+    ]);
+  });
+
+  it.each([
+    ["skill. ", "skill"],
+    [".", "_"],
+    ["..", "_"],
+  ])("sanitizes skill path edge case %j", (name, expected) => {
+    // Given
+    const files = {
+      "SKILL.md": [
+        "---",
+        "name: react",
+        "description: Review a request",
+        "---",
+        "",
+        "Body.",
+        "",
+      ].join("\n"),
+    };
+
+    // When
+    const translated = translateSkill({
+      sourceTool: "claude",
+      targetTool: "claude",
+      files,
+      options: { name },
+    });
+
+    // Then
+    expect(Object.keys(translated)).toEqual([
+      `.claude/skills/${expected}/SKILL.md`,
+    ]);
+  });
+
+  it("sanitizes command and agent output paths", () => {
+    // Given
+    const command = translateCommand({
+      sourceTool: "claude",
+      targetTool: "claude",
+      source: ["---", "description: Deploy", "---", "", "Body.", ""].join("\n"),
+      options: { name: "deploy:prod." },
+    });
+    const agent = translateAgent({
+      sourceTool: "claude",
+      targetTool: "claude",
+      source: [
+        "---",
+        "name: 'review:agent.'",
+        "description: Review",
+        "---",
+        "",
+        "Body.",
+        "",
+      ].join("\n"),
+    });
+
+    // Then
+    expect(Object.keys(command)).toEqual([".claude/commands/deploy-prod.md"]);
+    expect(Object.keys(agent)).toEqual([".claude/agents/review-agent.md"]);
+  });
+
   it("passes through extra files to the target skill directory", () => {
     // Given
     const files = {
