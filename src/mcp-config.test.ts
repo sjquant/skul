@@ -1008,7 +1008,6 @@ describe("TOML table headers", () => {
   it.each([
     ["a longer name", "[mcp_servers.docs-legacy]"],
     ["a different prefix", "[other_servers.docs]"],
-    ["an array of tables", "[[mcp_servers.docs]]"],
   ])("does not mistake %s for the same server", (_label, header) => {
     // Given a config declaring something that is not this server
     const existing = `${header}\ncommand = "other"\n`;

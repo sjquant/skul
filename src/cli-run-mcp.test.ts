@@ -1572,6 +1572,12 @@ describe("skul add with an Agent Plugins mcp.json", () => {
       }),
     );
     expect(removed).toContain("retry");
+    const pendingStatus = await run(["status", "--json"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    expect(pendingStatus).not.toContain("user-docs");
     fs.writeFileSync(configPath, validConfig);
     await run(["apply", "-y"], {
       homeDir,

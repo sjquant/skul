@@ -1280,34 +1280,7 @@ describe("pending MCP cleanup", () => {
     });
   }
 
-  it("preserves pending cleanup through clone, write and read", () => {
-    // Given a bundle with no installed tools and MCP servers pending cleanup
-    const bundle = {
-      tools: {},
-      pending_mcp_cleanup: [
-        { tool: "claude-code", path: ".mcp.json", servers: ["docs"] },
-      ],
-    };
-    // When the registry is parsed, cloned, written and read back
-    const parsed = parseRegistry(registryWithBundle(bundle));
-    const cloned = upsertRepoState(
-      parsed,
-      REPO_FINGERPRINT,
-      parsed.repos[REPO_FINGERPRINT]!,
-    );
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "skul-registry-"));
-    const file = path.join(homeDir, "registry.json");
-    writeRegistryFile(file, cloned);
-    // Then the bundle state is unchanged
-    expect(
-      readRegistryFile(file).worktrees[WORKTREE_ID]!.materialized_state.bundles[
-        "react-expert"
-      ],
-    ).toEqual(bundle);
-    fs.rmSync(homeDir, { recursive: true, force: true });
-  });
-
-  it("preserves displaced MCP servers through clone, write and read", () => {
+  it("preserves pending cleanup and displaced servers through clone, write and read", () => {
     // Given a bundle with displaced servers in both tool state and pending cleanup
     const displaced = {
       docs: { format: "json", value: { command: "user-own" } },
@@ -1331,10 +1304,10 @@ describe("pending MCP cleanup", () => {
     };
     // When the registry is parsed, cloned, written and read back
     const parsed = parseRegistry(registryWithBundle(bundle));
-    const cloned = upsertRepoState(
+    const cloned = upsertWorktreeState(
       parsed,
-      REPO_FINGERPRINT,
-      parsed.repos[REPO_FINGERPRINT]!,
+      WORKTREE_ID,
+      parsed.worktrees[WORKTREE_ID]!,
     );
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "skul-registry-"));
     const file = path.join(homeDir, "registry.json");

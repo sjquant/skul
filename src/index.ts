@@ -85,7 +85,6 @@ import {
 import {
   assertMcpServerConflictOwner,
   extractMcpOverlay,
-  findMcpServerCollisions,
   globalMcpCapableToolNames,
   type McpDisplacedServers,
   type McpServer,
@@ -95,6 +94,7 @@ import {
   type RenderedMcpServers,
   renderMcpServers,
   resolveMcpPluginPaths,
+  resolveMcpServerConflicts,
   subtractMcpConfigServers,
 } from "./mcp-config";
 import {
@@ -7056,27 +7056,22 @@ async function planTrackedMcpShadows(options: {
       }
     }
 
-    const collisions = new Set(
-      findMcpServerCollisions({
-        toolName,
-        renderedServers,
-        existingContent: headBlob.content,
-        ownedServerNames,
-        configPath: filePath,
-      }),
-    );
+    const conflictResolutions = await resolveMcpServerConflicts({
+      toolName,
+      renderedServers,
+      existingContent: headBlob.content,
+      ownedServerNames,
+      configPath: filePath,
+      resolveMcpServerConflict: options.resolveMcpServerConflict,
+    });
     const keptEntries: Array<[string, Record<string, unknown>]> = [];
 
     for (const [serverName, rendered] of Object.entries(renderedServers)) {
-      if (collisions.has(serverName)) {
-        const resolution = await options.resolveMcpServerConflict({
-          serverName,
-          configPath: filePath,
-        });
-
-        if (resolution.action === "keep-existing") {
-          continue;
-        }
+      if (
+        Object.hasOwn(conflictResolutions, serverName) &&
+        conflictResolutions[serverName] === "keep-existing"
+      ) {
+        continue;
       }
 
       keptEntries.push([serverName, rendered]);
@@ -7717,7 +7712,6 @@ async function prepareBundleMcpMaterialization(options: {
         bundleName: options.bundleName,
         libraryDir: options.libraryDir,
         existingMcpServers,
-        existingMcpDisplacedServers,
         otherMcpServerOwners,
         resolveMcpServerConflict: options.prompts.resolveMcpServerConflict,
         deferredWriteTargets: options.deferredWriteTargets,
@@ -10137,10 +10131,23 @@ async function applyGlobal(options: {
 function buildMaterializationStatusJson(
   status: ReturnType<typeof collectMaterializationStatus>,
 ) {
+  const pendingMcpCleanup = status.pending_mcp_cleanup
+    ? Object.fromEntries(
+        Object.entries(status.pending_mcp_cleanup).map(
+          ([bundleName, ownerships]) => [
+            bundleName,
+            ownerships.map(({ tool, path, servers }) => ({
+              tool,
+              path,
+              servers,
+            })),
+          ],
+        ),
+      )
+    : undefined;
+
   return {
-    ...(status.pending_mcp_cleanup
-      ? { pending_mcp_cleanup: status.pending_mcp_cleanup }
-      : {}),
+    ...(pendingMcpCleanup ? { pending_mcp_cleanup: pendingMcpCleanup } : {}),
     bundles: Object.fromEntries(
       Object.entries(status.bundles).map(([bundleName, bundleState]) => [
         bundleName,

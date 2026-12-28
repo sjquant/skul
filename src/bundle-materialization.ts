@@ -24,7 +24,6 @@ import type {
 import { findSymlinkInPath, pathDepth, writeFileAtomic } from "./fs-utils";
 import {
   assertMcpServerConflictOwner,
-  findMcpServerCollisions,
   type McpDisplacedServer,
   type McpDisplacedServers,
   type McpServer,
@@ -34,6 +33,7 @@ import {
   readBundleMcpServers,
   renderMcpServers,
   resolveMcpPluginPaths,
+  resolveMcpServerConflicts,
   supportsMcpConfig,
 } from "./mcp-config";
 import type { RootInstructionMode } from "./registry";
@@ -974,8 +974,6 @@ async function planMcpTargetWrites(options: {
     const ownedServerNames = options.existingMcpServers?.[repoRelPath] ?? [];
     const existingDisplacedServers =
       options.existingMcpDisplacedServers?.[repoRelPath] ?? {};
-    const conflictResolutionEntries: Array<[string, McpServerConflictAction]> =
-      [];
     const otherOwners = options.otherMcpServerOwners?.[repoRelPath];
 
     if (otherOwners) {
@@ -991,31 +989,24 @@ async function planMcpTargetWrites(options: {
       }
     }
 
-    if (options.resolveMcpServerConflict) {
-      const collisions = findMcpServerCollisions({
-        toolName,
-        renderedServers,
-        ...(existingContent !== null ? { existingContent } : {}),
-        ownedServerNames,
-        configPath: repoRelPath,
-      });
-
-      for (const serverName of collisions) {
-        const resolution = await options.resolveMcpServerConflict({
-          serverName,
+    const conflictResolutions = options.resolveMcpServerConflict
+      ? await resolveMcpServerConflicts({
+          toolName,
+          renderedServers,
+          ...(existingContent !== null ? { existingContent } : {}),
+          ownedServerNames,
           configPath: repoRelPath,
-        });
-        conflictResolutionEntries.push([serverName, resolution.action]);
-      }
-    }
+          resolveMcpServerConflict: options.resolveMcpServerConflict,
+        })
+      : {};
 
     const merged = mergeRenderedMcpServers({
       toolName,
       renderedServers,
       ...(existingContent !== null ? { existingContent } : {}),
       ownedServerNames,
-      ...(conflictResolutionEntries.length > 0
-        ? { conflictResolutions: Object.fromEntries(conflictResolutionEntries) }
+      ...(Object.keys(conflictResolutions).length > 0
+        ? { conflictResolutions }
         : {}),
       configPath: repoRelPath,
     });
@@ -1063,7 +1054,6 @@ export async function prepareMcpServerConflictResolver(options: {
   bundleName?: string;
   libraryDir?: string;
   existingMcpServers?: Record<string, string[]>;
-  existingMcpDisplacedServers?: Record<string, McpDisplacedServers>;
   otherMcpServerOwners?: Record<string, Record<string, string>>;
   resolveMcpServerConflict: PromptClient["resolveMcpServerConflict"];
   deferredWriteTargets?: Set<string>;
@@ -1100,9 +1090,6 @@ export async function prepareMcpServerConflictResolver(options: {
     ...(options.libraryDir ? { libraryDir: options.libraryDir } : {}),
     ...(options.existingMcpServers
       ? { existingMcpServers: options.existingMcpServers }
-      : {}),
-    ...(options.existingMcpDisplacedServers
-      ? { existingMcpDisplacedServers: options.existingMcpDisplacedServers }
       : {}),
     ...(options.otherMcpServerOwners
       ? { otherMcpServerOwners: options.otherMcpServerOwners }

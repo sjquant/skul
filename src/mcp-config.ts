@@ -482,6 +482,22 @@ export function findMcpServerCollisions(options: {
       dialect.serversKey,
     );
 
+    if (declarations.opaque && serverNames.length > 0) {
+      throw new Error(
+        `MCP configuration ${label} declares ${dialect.serversKey} as an inline table.\nSkul cannot safely inspect or update it; use [${dialect.serversKey}] or [${dialect.serversKey}.<name>] tables instead.`,
+      );
+    }
+
+    const unsupportedName = serverNames.find((serverName) =>
+      declarations.unsupportedNames.has(serverName),
+    );
+
+    if (unsupportedName) {
+      throw new Error(
+        `MCP server "${unsupportedName}" is declared in ${label} in a form Skul cannot safely replace.\nUse a [${dialect.serversKey}.${unsupportedName}] table or remove the conflicting entry first.`,
+      );
+    }
+
     return serverNames.filter((serverName) =>
       isMcpServerCollision(
         owned.has(serverName),
@@ -501,6 +517,35 @@ export function findMcpServerCollisions(options: {
       Object.hasOwn(existingServers, serverName),
     ),
   );
+}
+
+/** Prompts for each colliding server in display order and returns chosen actions. */
+export async function resolveMcpServerConflicts(options: {
+  toolName: ToolName;
+  renderedServers: RenderedMcpServers;
+  existingContent?: string;
+  ownedServerNames?: string[];
+  configPath: string;
+  resolveMcpServerConflict: (
+    conflict: McpServerConflict,
+  ) => Promise<McpServerConflictResolution>;
+}): Promise<Record<string, McpServerConflictAction>> {
+  const collisions = new Set(findMcpServerCollisions(options));
+  const resolvedEntries: Array<[string, McpServerConflictAction]> = [];
+
+  for (const serverName of Object.keys(options.renderedServers)) {
+    if (!collisions.has(serverName)) {
+      continue;
+    }
+
+    const resolution = await options.resolveMcpServerConflict({
+      serverName,
+      configPath: options.configPath,
+    });
+    resolvedEntries.push([serverName, resolution.action]);
+  }
+
+  return Object.fromEntries(resolvedEntries);
 }
 
 function isMcpServerCollision(owned: boolean, present: boolean): boolean {
@@ -935,56 +980,20 @@ function matchTomlTableHeader(line: string): string[] | null {
   const trimmed = stripTomlComment(line).trim();
 
   // `[[x]]` declares an array of tables, which is not a shape MCP servers use.
-  if (!trimmed.startsWith("[") || trimmed.startsWith("[[")) {
+  if (
+    !trimmed.startsWith("[") ||
+    trimmed.startsWith("[[") ||
+    !trimmed.endsWith("]")
+  ) {
     return null;
   }
 
-  if (!trimmed.endsWith("]")) {
-    return null;
-  }
-
-  const segments: string[] = [];
-  let rest = trimmed.slice(1, -1);
-
-  for (;;) {
-    rest = rest.trimStart();
-    const quoted = rest.match(/^"((?:[^"\\]|\\.)*)"/);
-    const literal = rest.match(/^'([^']*)'/);
-    const bare = rest.match(/^[A-Za-z0-9_-]+/);
-
-    if (quoted) {
-      try {
-        segments.push(JSON.parse(quoted[0]) as string);
-      } catch {
-        return null;
-      }
-      rest = rest.slice(quoted[0].length);
-    } else if (literal) {
-      segments.push(literal[1]);
-      rest = rest.slice(literal[0].length);
-    } else if (bare) {
-      segments.push(bare[0]);
-      rest = rest.slice(bare[0].length);
-    } else {
-      return null;
-    }
-
-    rest = rest.trimStart();
-
-    if (rest === "") {
-      return segments;
-    }
-
-    if (!rest.startsWith(".")) {
-      return null;
-    }
-
-    rest = rest.slice(1);
-  }
+  return parseTomlKeySegments(trimmed.slice(1, -1), false);
 }
 
 interface TomlServerDeclarations {
   names: Set<string>;
+  unsupportedNames: Set<string>;
   opaque: boolean;
 }
 
@@ -993,6 +1002,7 @@ function collectTomlServerDeclarations(
   tablePrefix: string,
 ): TomlServerDeclarations {
   const names = new Set<string>();
+  const unsupportedNames = new Set<string>();
   const state: TomlScanState = { depth: 0, multilineDelimiter: null };
   let currentTable: string[] | null = null;
   let inRoot = true;
@@ -1010,11 +1020,12 @@ function collectTomlServerDeclarations(
         const commented = stripTomlComment(line).trim();
 
         if (commented.endsWith("]]")) {
-          const segments = parseTomlKeyPath(commented.slice(2, -2));
+          const segments = parseTomlKeySegments(commented.slice(2, -2), false);
 
           if (segments) {
             if (segments.length >= 2 && segments[0] === tablePrefix) {
               names.add(segments[1]);
+              unsupportedNames.add(segments[1]);
             } else if (segments.length === 1 && segments[0] === tablePrefix) {
               opaque = true;
             }
@@ -1035,7 +1046,7 @@ function collectTomlServerDeclarations(
         continue;
       }
 
-      const keySegments = parseTomlDottedKeySegments(line);
+      const keySegments = parseTomlKeySegments(line, true);
 
       if (keySegments) {
         if (inRoot && keySegments[0] === tablePrefix) {
@@ -1043,6 +1054,7 @@ function collectTomlServerDeclarations(
             opaque = true;
           } else {
             names.add(keySegments[1]);
+            unsupportedNames.add(keySegments[1]);
           }
         } else if (
           !inRoot &&
@@ -1050,6 +1062,7 @@ function collectTomlServerDeclarations(
           currentTable[0] === tablePrefix
         ) {
           names.add(keySegments[0]);
+          unsupportedNames.add(keySegments[0]);
         }
       }
     }
@@ -1057,10 +1070,13 @@ function collectTomlServerDeclarations(
     scanTomlLineState(line, state);
   }
 
-  return { names, opaque };
+  return { names, unsupportedNames, opaque };
 }
 
-function parseTomlKeyPath(source: string): string[] | null {
+function parseTomlKeySegments(
+  source: string,
+  requireEquals: boolean,
+): string[] | null {
   const trimmed = stripTomlComment(source).trim();
 
   if (trimmed === "") {
@@ -1083,47 +1099,20 @@ function parseTomlKeyPath(source: string): string[] | null {
 
     const next = reader.source[reader.index];
 
-    if (next === undefined) {
-      return segments;
-    }
-
-    if (next !== ".") {
-      return null;
-    }
-
-    reader.index += 1;
-  }
-}
-
-function parseTomlDottedKeySegments(line: string): string[] | null {
-  const source = stripTomlComment(line).trim();
-
-  if (source === "") {
-    return null;
-  }
-
-  const reader: TomlReader = { source, index: 0 };
-  const segments: string[] = [];
-
-  for (;;) {
-    skipTomlWhitespace(reader);
-    const key = readTomlKey(reader);
-
-    if (key === null) {
-      return null;
-    }
-
-    segments.push(key);
-    skipTomlWhitespace(reader);
-
-    const next = reader.source[reader.index];
-
     if (next === ".") {
       reader.index += 1;
       continue;
     }
 
-    return next === "=" ? segments : null;
+    if (next === undefined) {
+      return requireEquals ? null : segments;
+    }
+
+    if (next === "=") {
+      return requireEquals ? segments : null;
+    }
+
+    return null;
   }
 }
 
