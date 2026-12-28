@@ -7845,22 +7845,21 @@ function withoutOwnedMcpServers(
       ),
     );
     const servers = ownership.servers.filter((name) => !owned.has(name));
-    const displacedServers = ownership.displaced_servers
+    const { displaced_servers: displacedServers, ...rest } = ownership;
+    const remainingDisplaced = displacedServers
       ? Object.fromEntries(
-          Object.entries(ownership.displaced_servers).filter(
-            ([name]) => !owned.has(name),
-          ),
+          Object.entries(displacedServers).filter(([name]) => !owned.has(name)),
         )
       : undefined;
 
     return servers.length > 0
       ? [
           {
-            ...ownership,
+            ...rest,
             servers,
-            ...(displacedServers !== undefined &&
-            Object.keys(displacedServers).length > 0
-              ? { displaced_servers: displacedServers }
+            ...(remainingDisplaced !== undefined &&
+            Object.keys(remainingDisplaced).length > 0
+              ? { displaced_servers: remainingDisplaced }
               : {}),
           },
         ]

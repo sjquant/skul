@@ -482,26 +482,11 @@ export function findMcpServerCollisions(options: {
       dialect.serversKey,
     );
 
-    if (declarations.opaque && serverNames.length > 0) {
-      throw new Error(
-        `MCP configuration ${label} declares ${dialect.serversKey} as an inline table.\nSkul cannot safely inspect or update it; use [${dialect.serversKey}] or [${dialect.serversKey}.<name>] tables instead.`,
-      );
-    }
-
-    const unsupportedName = serverNames.find((serverName) =>
-      declarations.unsupportedNames.has(serverName),
-    );
-
-    if (unsupportedName) {
-      throw new Error(
-        `MCP server "${unsupportedName}" is declared in ${label} in a form Skul cannot safely replace.\nUse a [${dialect.serversKey}.${unsupportedName}] table or remove the conflicting entry first.`,
-      );
-    }
-
     return serverNames.filter((serverName) =>
       isMcpServerCollision(
         owned.has(serverName),
-        declarations.names.has(serverName) ||
+        declarations.opaque ||
+          declarations.names.has(serverName) ||
           Object.hasOwn(blockTables, serverName),
       ),
     );
@@ -698,9 +683,13 @@ function mergeTomlBlock(options: {
     }
 
     if (declarations.opaque) {
-      throw new Error(
-        `MCP configuration ${options.label} declares ${options.tablePrefix} as an inline table.\nSkul cannot safely inspect or update it; use [${options.tablePrefix}] or [${options.tablePrefix}.<name>] tables instead.`,
-      );
+      const opaqueMessage = `MCP configuration ${options.label} declares ${options.tablePrefix} as an inline table.\nSkul cannot safely inspect or update it; use [${options.tablePrefix}] or [${options.tablePrefix}.<name>] tables instead.`;
+
+      if (resolveConflict(serverName, opaqueMessage) === "keep-existing") {
+        continue;
+      }
+
+      throw new Error(opaqueMessage);
     }
 
     const owned = options.owned.has(serverName);

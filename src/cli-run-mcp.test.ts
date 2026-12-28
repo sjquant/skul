@@ -1125,6 +1125,50 @@ describe("skul add with an Agent Plugins mcp.json", () => {
     expect(fs.readFileSync(path.join(cwd, ".mcp.json"), "utf8")).toBe(original);
   });
 
+  it("uses the bundle server with --yes and restores the existing server on removal", async () => {
+    // Given a user configuration already declaring the bundle's server
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir, {
+      mcpServers: { docs: { type: "stdio", command: "docs-server" } },
+    });
+    const configPath = path.join(cwd, ".mcp.json");
+    fs.writeFileSync(
+      configPath,
+      `${JSON.stringify(
+        { mcpServers: { docs: { type: "stdio", command: "user-docs" } } },
+        null,
+        2,
+      )}\n`,
+    );
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "keep-existing" as const,
+    }));
+
+    // When the bundle is added with --yes
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the interactive resolver is skipped and the bundle server wins
+    expect(resolveMcpServerConflict).not.toHaveBeenCalled();
+    expect(readMcpServers(configPath).docs).toMatchObject({
+      command: "docs-server",
+    });
+
+    // And removal restores the displaced server
+    await run(["remove", BUNDLE, "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    expect(readMcpServers(configPath).docs).toMatchObject({
+      command: "user-docs",
+    });
+  });
+
   it("restores a displaced Codex server when the bundle is removed", async () => {
     // Given a Codex config that already declares the "docs" server
     const homeDir = createHomeDir();

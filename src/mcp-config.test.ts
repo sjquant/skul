@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   extractMcpOverlay,
@@ -9,6 +9,7 @@ import {
   mergeRenderedMcpServers,
   parseMcpConfig,
   renderMcpServers,
+  resolveMcpServerConflicts,
   subtractMcpConfigServers,
   supportsMcpConfig,
 } from "./mcp-config";
@@ -1080,6 +1081,34 @@ describe("TOML table headers", () => {
 
     // When a bundle would add a server / Then Skul fails closed
     expect(() => mergeDocs(existing)).toThrow(/inline table/);
+  });
+
+  it("prompts for an inline server and allows keeping it", async () => {
+    // Given a valid TOML config declaring docs as an inline server
+    const existing = '[mcp_servers]\ndocs = { command = "user-own" }\n';
+    const resolver = vi.fn(async () => ({
+      action: "keep-existing" as const,
+    }));
+
+    // When conflict resolution runs
+    const resolutions = await resolveMcpServerConflicts({
+      toolName: "codex",
+      renderedServers: renderMcpServers({
+        toolName: "codex",
+        servers: docs,
+        pluginPaths: PLUGIN_PATHS,
+      }),
+      existingContent: existing,
+      configPath: ".codex/config.toml",
+      resolveMcpServerConflict: resolver,
+    });
+
+    // Then the user is prompted and keep-existing is accepted
+    expect(resolver).toHaveBeenCalledWith({
+      serverName: "docs",
+      configPath: ".codex/config.toml",
+    });
+    expect(resolutions).toEqual({ docs: "keep-existing" });
   });
 });
 
