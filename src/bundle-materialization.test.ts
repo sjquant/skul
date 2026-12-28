@@ -9,7 +9,10 @@ import {
   materializeBundle,
   previewMaterializeBundleWriteTargets,
 } from "./bundle-materialization";
-import type { ToolName } from "./tool-mapping";
+import {
+  PROJECT_TOOL_MATERIALIZATION_LAYOUT,
+  type ToolName,
+} from "./tool-mapping";
 import {
   formatExpectedRootInstructionDocument,
   formatRootInstructionBundleBlock,
@@ -785,6 +788,114 @@ describe("materializeBundle", () => {
         "utf8",
       ),
     ).toBe("# jina\n");
+  });
+
+  it("asks once for a conflicting sanitized skill directory", async () => {
+    // Given a user directory matching a sanitized namespaced skill name
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(repoRoot, ".agents", "skills", "ghosts-reframe", "SKILL.md"),
+      "user skill\n",
+    );
+    writeFile(
+      path.join(
+        repoRoot,
+        ".agents",
+        "skills",
+        "ghosts-reframe",
+        "references",
+        "jina.md",
+      ),
+      "user ref\n",
+    );
+    writeFile(
+      path.join(bundleDir, "skills", "reframe", "SKILL.md"),
+      "---\nname: ghosts:reframe\ndescription: Reframe\n---\nReframe.\n",
+    );
+    writeFile(
+      path.join(bundleDir, "skills", "reframe", "references", "jina.md"),
+      "# jina\n",
+    );
+    const resolveFileConflict = vi
+      .fn()
+      .mockResolvedValue({ action: "overwrite" });
+
+    // When
+    await materializeBundle({
+      repoRoot,
+      bundleDir,
+      manifest: {
+        tools: { codex: { skills: { path: "skills" } } },
+      },
+      resolveFileConflict,
+    });
+
+    // Then the prompts use the sanitized directory name once
+    expect(resolveFileConflict).toHaveBeenCalledTimes(1);
+    expect(resolveFileConflict).toHaveBeenCalledWith("ghosts-reframe");
+    expect(
+      fs.readFileSync(
+        path.join(repoRoot, ".agents", "skills", "ghosts-reframe", "SKILL.md"),
+        "utf8",
+      ),
+    ).toContain("name: ghosts:reframe");
+    expect(
+      fs.readFileSync(
+        path.join(
+          repoRoot,
+          ".agents",
+          "skills",
+          "ghosts-reframe",
+          "references",
+          "jina.md",
+        ),
+        "utf8",
+      ),
+    ).toBe("# jina\n");
+  });
+
+  it.each([
+    ["a POSIX absolute path", "/escape/AGENTS.md"],
+    ["a Windows absolute path", "C:/escape/AGENTS.md"],
+    ["a parent traversal", "../escape/AGENTS.md"],
+    ["a dot segment", "skills/./escape.md"],
+    ["an empty segment", "skills//escape.md"],
+    ["a backslash segment", "skills\\escape.md"],
+  ])("rejects %s in preview and materialization", async (_label, badPath) => {
+    // Given a layout that remaps translated output outside the repo
+    const repoRoot = createTempDir("skul-repo-");
+    const bundleDir = createTempDir("skul-bundle-");
+    writeFile(
+      path.join(bundleDir, "skills", "react", "SKILL.md"),
+      "---\nname: react\ndescription: React\n---\n",
+    );
+    const manifest: BundleManifest = {
+      tools: { codex: { skills: { path: "skills" } } },
+    };
+    const pathLayout = {
+      ...PROJECT_TOOL_MATERIALIZATION_LAYOUT,
+      remapRepoRelPath: () => badPath,
+    };
+
+    // When / Then preview and materialization both reject before writing
+    expect(() =>
+      previewMaterializeBundleWriteTargets({
+        repoRoot,
+        bundleDir,
+        manifest,
+        pathLayout,
+      }),
+    ).toThrow(/Refusing to write outside the repository/);
+    await expect(
+      materializeBundle({
+        repoRoot,
+        bundleDir,
+        manifest,
+        pathLayout,
+      }),
+    ).rejects.toThrow(/Refusing to write outside the repository/);
+    expect(fs.existsSync(path.join(repoRoot, ".agents"))).toBe(false);
   });
 
   it("throws without calling the callback when the destination is already reserved by a prior file in the same run", async () => {

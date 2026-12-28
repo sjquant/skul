@@ -711,7 +711,7 @@ function safePathSegment(name: string): string {
     .join("")
     .replace(/[. ]+$/g, "");
 
-  if (sanitized === "" || sanitized === "." || sanitized === "..") {
+  if (sanitized === "") {
     return "_";
   }
 

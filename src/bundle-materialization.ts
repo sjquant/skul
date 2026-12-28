@@ -546,7 +546,10 @@ function assertRepoRelativeWritePath(repoRelPath: string): void {
   const segments = repoRelPath.split("/");
 
   if (
-    path.isAbsolute(repoRelPath) ||
+    path.posix.isAbsolute(repoRelPath) ||
+    path.win32.isAbsolute(repoRelPath) ||
+    repoRelPath.includes(":") ||
+    repoRelPath.includes("\0") ||
     segments.some(
       (segment) =>
         segment === "" ||
@@ -557,6 +560,17 @@ function assertRepoRelativeWritePath(repoRelPath: string): void {
   ) {
     throw new Error(`Refusing to write outside the repository: ${repoRelPath}`);
   }
+}
+
+/** Remaps a translated path and rejects it when it would leave the repository. */
+function remapTranslatedRepoRelPath(
+  pathLayout: ToolMaterializationLayout,
+  toolName: ToolName,
+  repoRelPath: string,
+): string {
+  const remapped = pathLayout.remapRepoRelPath(toolName, repoRelPath);
+  assertRepoRelativeWritePath(remapped);
+  return remapped;
 }
 
 /** Resolves a slash-delimited repo-relative path against the repository root. */
@@ -604,7 +618,8 @@ async function planRootInstructionTarget(options: {
   for (const [origRelPath, content] of Object.entries(
     translatedContentByPath,
   )) {
-    const repoRelPath = options.pathLayout.remapRepoRelPath(
+    const repoRelPath = remapTranslatedRepoRelPath(
+      options.pathLayout,
       options.toolName,
       origRelPath,
     );
@@ -973,7 +988,16 @@ async function planNativeTarget(options: {
           reservedDestinations,
           claimedWriteTargets: options.claimedWriteTargets,
           assertSafeWriteTarget: options.assertSafeWriteTarget,
-          resolveFileConflict,
+          resolveFileConflict: createItemScopedConflictResolver({
+            itemRelativePath: firstTranslatedPathSegment({
+              translated,
+              pathLayout: options.pathLayout,
+              toolName: options.toolName,
+              targetRoot,
+              fallback: nativeRelativePath,
+            }),
+            resolveFileConflict: options.resolveFileConflict,
+          }),
           targetRoot,
         });
         continue;
@@ -1008,7 +1032,16 @@ async function planNativeTarget(options: {
         reservedDestinations,
         claimedWriteTargets: options.claimedWriteTargets,
         assertSafeWriteTarget: options.assertSafeWriteTarget,
-        resolveFileConflict,
+        resolveFileConflict: createItemScopedConflictResolver({
+          itemRelativePath: firstTranslatedPathSegment({
+            translated,
+            pathLayout: options.pathLayout,
+            toolName: options.toolName,
+            targetRoot,
+            fallback: nativeRelativePath,
+          }),
+          resolveFileConflict: options.resolveFileConflict,
+        }),
         targetRoot,
       });
       continue;
@@ -1043,7 +1076,8 @@ async function planTranslatedItemFiles(options: {
   targetRoot: string;
 }): Promise<void> {
   for (const [origRelPath, content] of Object.entries(options.translated)) {
-    const repoRelPath = options.pathLayout.remapRepoRelPath(
+    const repoRelPath = remapTranslatedRepoRelPath(
+      options.pathLayout,
       options.toolName,
       origRelPath,
     );
@@ -1059,6 +1093,35 @@ async function planTranslatedItemFiles(options: {
       targetRoot: options.targetRoot,
     });
   }
+}
+
+function firstTranslatedPathSegment(options: {
+  translated: Record<string, string>;
+  pathLayout: ToolMaterializationLayout;
+  toolName: ToolName;
+  targetRoot: string;
+  fallback: string;
+}): string {
+  const firstPath = Object.keys(options.translated)[0];
+
+  if (!firstPath) {
+    return options.fallback;
+  }
+
+  const repoRelPath = remapTranslatedRepoRelPath(
+    options.pathLayout,
+    options.toolName,
+    firstPath,
+  );
+
+  if (!repoRelPath.startsWith(`${options.targetRoot}/`)) {
+    return options.fallback;
+  }
+
+  const relativePath = repoRelPath.slice(options.targetRoot.length + 1);
+  const slashIndex = relativePath.indexOf("/");
+
+  return slashIndex === -1 ? relativePath : relativePath.slice(0, slashIndex);
 }
 
 function createItemScopedConflictResolver(options: {
@@ -1163,7 +1226,7 @@ function pathLayoutPath(
 ): string {
   return path.join(
     repoRoot,
-    pathLayout.remapRepoRelPath(toolName, repoRelativePath),
+    remapTranslatedRepoRelPath(pathLayout, toolName, repoRelativePath),
   );
 }
 
@@ -1649,28 +1712,35 @@ async function planCanonicalTarget(options: {
   resolvedBundleItemRefs?: ReadonlyMap<string, ResolvedBundleItemRef>;
 }): Promise<void> {
   const reservedDestinations = new Set<string>();
+  const targetRoot = resolveDirectoryTargetRoot({
+    pathLayout: options.pathLayout,
+    toolName: options.toolName,
+    targetName: options.targetName,
+    repoRoot: options.repoRoot,
+  });
 
   for (const item of listCanonicalTargetItems(options)) {
     const translated = translateCanonicalTargetItem({ ...options, item });
     const itemResolveFileConflict =
       options.targetName === "skills"
         ? createItemScopedConflictResolver({
-            itemRelativePath: item.itemName,
+            itemRelativePath: firstTranslatedPathSegment({
+              translated,
+              pathLayout: options.pathLayout,
+              toolName: options.toolName,
+              targetRoot,
+              fallback: item.itemName,
+            }),
             resolveFileConflict: options.resolveFileConflict,
           })
         : options.resolveFileConflict;
 
     for (const [origRelPath, content] of Object.entries(translated)) {
-      const repoRelPath = options.pathLayout.remapRepoRelPath(
+      const repoRelPath = remapTranslatedRepoRelPath(
+        options.pathLayout,
         options.toolName,
         origRelPath,
       );
-      const targetRoot = resolveDirectoryTargetRoot({
-        pathLayout: options.pathLayout,
-        toolName: options.toolName,
-        targetName: options.targetName,
-        repoRoot: options.repoRoot,
-      });
       await planTranslatedFile({
         repoRelPath,
         content,
@@ -1916,7 +1986,11 @@ function previewCanonicalTargetWriteTargets(options: {
     const translated = translateCanonicalTargetItem({ ...options, item });
     writeTargets.push(
       ...Object.keys(translated).map((repoRelPath) =>
-        options.pathLayout.remapRepoRelPath(options.toolName, repoRelPath),
+        remapTranslatedRepoRelPath(
+          options.pathLayout,
+          options.toolName,
+          repoRelPath,
+        ),
       ),
     );
   }
@@ -1937,7 +2011,7 @@ function previewRootInstructionWriteTargets(options: {
   }
 
   return Object.keys(readTranslatedRootInstructionTargets(options)).map((p) =>
-    options.pathLayout.remapRepoRelPath(options.toolName, p),
+    remapTranslatedRepoRelPath(options.pathLayout, options.toolName, p),
   );
 }
 
