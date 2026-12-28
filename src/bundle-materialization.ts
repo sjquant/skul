@@ -951,10 +951,6 @@ async function planNativeTarget(options: {
   const targetRoot = repoRelPathOf(options.repoRoot, destinationDir);
   assertRepoRelativeWritePath(targetRoot);
 
-  if (!fs.existsSync(destinationDir)) {
-    options.toolPlan.ownedDirectories.add(targetRoot);
-  }
-
   for (const item of listNativeTargetItems(options)) {
     const sourcePath = item.resolvedRef?.path ?? item.localPath;
     const nativeRelativePath = item.nativeRelativePath;
@@ -998,12 +994,17 @@ async function planNativeTarget(options: {
       continue;
     }
 
+    assertRepoRelativeWritePath(nativeRelativePath);
     const destinationPath = path.join(destinationDir, nativeRelativePath);
     assertRepoRelativeWritePath(
       repoRelPathOf(options.repoRoot, destinationPath),
     );
 
     if (item.kind === "directory") {
+      if (!fs.existsSync(destinationDir)) {
+        options.toolPlan.ownedDirectories.add(targetRoot);
+      }
+
       await planDirectoryCopy({
         sourceDir: sourcePath,
         destinationDir: destinationPath,
@@ -1019,6 +1020,10 @@ async function planNativeTarget(options: {
         }),
       });
       continue;
+    }
+
+    if (!fs.existsSync(destinationDir)) {
+      options.toolPlan.ownedDirectories.add(targetRoot);
     }
 
     await planFileCopy({
@@ -1201,6 +1206,11 @@ function previewNativeTargetWriteTargets(options: {
       return [];
     }
 
+    assertRepoRelativeWritePath(nativeRelativePath);
+    const itemRelativePath = toRepoRelative(
+      path.join(destinationDir, nativeRelativePath),
+    );
+
     if (item.kind === "directory") {
       return listRelativeFiles(sourcePath).map((relativePath) =>
         toRepoRelative(
@@ -1209,7 +1219,7 @@ function previewNativeTargetWriteTargets(options: {
       );
     }
 
-    return [toRepoRelative(path.join(destinationDir, nativeRelativePath))];
+    return [itemRelativePath];
   });
 }
 
@@ -1756,19 +1766,30 @@ function resolveTranslatedTargetRoot(options: {
     );
   }
 
-  const remappedPaths = Object.keys(options.translated).map((origRelPath) =>
+  const translatedPaths = Object.keys(options.translated);
+
+  if (translatedPaths.length === 0) {
+    return roots[0];
+  }
+
+  const remappedPaths = translatedPaths.map((origRelPath) =>
     remapTranslatedRepoRelPath(
       options.pathLayout,
       options.toolName,
       origRelPath,
     ),
   );
-
-  return (
-    roots.find((root) =>
-      remappedPaths.some((filePath) => filePath.startsWith(`${root}/`)),
-    ) ?? roots[0]
+  const matchingRoot = roots.find((root) =>
+    remappedPaths.every((filePath) => filePath.startsWith(`${root}/`)),
   );
+
+  if (!matchingRoot) {
+    throw new Error(
+      `Cannot resolve a ${options.toolName} target directory for translated paths: ${translatedPaths.join(", ")}`,
+    );
+  }
+
+  return matchingRoot;
 }
 
 function listCanonicalTargetItems(options: {
@@ -2036,23 +2057,6 @@ function previewRootInstructionWriteTargets(options: {
   return Object.keys(readTranslatedRootInstructionTargets(options)).map((p) =>
     remapTranslatedRepoRelPath(options.pathLayout, options.toolName, p),
   );
-}
-
-function resolveDirectoryTargetRoot(options: {
-  pathLayout: ToolMaterializationLayout;
-  toolName: ToolName;
-  targetName: ToolTargetName;
-  repoRoot: string;
-}): string {
-  const root = resolveOptionalDirectoryTargetRoot(options);
-
-  if (root === null) {
-    throw new Error(
-      `Tool ${options.toolName} does not support ${options.targetName}`,
-    );
-  }
-
-  return root;
 }
 
 function resolveOptionalDirectoryTargetRoot(options: {
