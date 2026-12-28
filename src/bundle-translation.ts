@@ -695,8 +695,29 @@ function renderCodexSkillPolicy(allowImplicitInvocation: boolean): string {
   return `policy:\n  allow_implicit_invocation: ${allowImplicitInvocation}\n`;
 }
 
+const WINDOWS_RESERVED_DEVICE_NAME =
+  /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
 function skillDirectoryPath(tool: SkillTool, name: string): string {
-  return `${targetBasePath(tool, "skills")}/${name}`;
+  return `${targetBasePath(tool, "skills")}/${safePathSegment(name)}`;
+}
+
+function safePathSegment(name: string): string {
+  const sanitized = Array.from(name, (character) =>
+    character.charCodeAt(0) < 0x20 || '<>:"/\\|?*'.includes(character)
+      ? "-"
+      : character,
+  )
+    .join("")
+    .replace(/[. ]+$/g, "");
+
+  if (sanitized === "" || sanitized === "." || sanitized === "..") {
+    return "_";
+  }
+
+  return WINDOWS_RESERVED_DEVICE_NAME.test(sanitized)
+    ? `_${sanitized}`
+    : sanitized;
 }
 
 function skillFilePath(
@@ -707,16 +728,19 @@ function skillFilePath(
 }
 
 function commandFilePath(tool: CommandTool, name: string): string {
-  return `${targetBasePath(tool, "commands")}/${name}.md`;
+  return `${targetBasePath(tool, "commands")}/${safePathSegment(name)}.md`;
 }
 
 function agentFilePath(tool: AgentTool, name: string): string {
-  if (tool === "codex") return `${targetBasePath(tool, "agents")}/${name}.toml`;
+  const pathName = safePathSegment(name);
+
+  if (tool === "codex")
+    return `${targetBasePath(tool, "agents")}/${pathName}.toml`;
   if (tool === "copilot")
-    return `${targetBasePath(tool, "agents")}/${name}.agent.md`;
+    return `${targetBasePath(tool, "agents")}/${pathName}.agent.md`;
   if (tool === "antigravity")
-    return `${targetBasePath(tool, "agents")}/${name}/agent.md`;
-  return `${targetBasePath(tool, "agents")}/${name}.md`;
+    return `${targetBasePath(tool, "agents")}/${pathName}/agent.md`;
+  return `${targetBasePath(tool, "agents")}/${pathName}.md`;
 }
 
 function rootInstructionFilePath(tool: RootInstructionTool): string {

@@ -541,6 +541,24 @@ function deepestFirst(left: string, right: string): number {
   return depthDifference !== 0 ? depthDifference : left.localeCompare(right);
 }
 
+/** Rejects translated paths that are absolute or traverse above the repository. */
+function assertRepoRelativeWritePath(repoRelPath: string): void {
+  const segments = repoRelPath.split("/");
+
+  if (
+    path.isAbsolute(repoRelPath) ||
+    segments.some(
+      (segment) =>
+        segment === "" ||
+        segment === "." ||
+        segment === ".." ||
+        segment.includes("\\"),
+    )
+  ) {
+    throw new Error(`Refusing to write outside the repository: ${repoRelPath}`);
+  }
+}
+
 /** Resolves a slash-delimited repo-relative path against the repository root. */
 function repoAbsPath(repoRoot: string, repoRelPath: string): string {
   return path.join(repoRoot, ...repoRelPath.split("/"));
@@ -1964,6 +1982,8 @@ async function planTranslatedFile(options: {
     | undefined;
   targetRoot?: string;
 }): Promise<void> {
+  assertRepoRelativeWritePath(options.repoRelPath);
+
   // Conflict resolution paths are expressed relative to the target root. Directory-based
   // targets use the two-segment tool root (e.g. ".cursor/skills"); repo-root files use "".
   const targetRoot =
