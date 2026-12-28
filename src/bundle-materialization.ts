@@ -683,10 +683,15 @@ export function resolveMcpRepoRelPath(options: {
   const destinationPath = (
     options.pathLayout ?? PROJECT_TOOL_MATERIALIZATION_LAYOUT
   ).resolveToolTargetPath(options.toolName, "mcp", options.repoRoot);
-
-  return destinationPath
+  const repoRelPath = destinationPath
     ? path.relative(options.repoRoot, destinationPath).split(path.sep).join("/")
     : null;
+
+  if (repoRelPath) {
+    assertRepoRelativeWritePath(repoRelPath);
+  }
+
+  return repoRelPath;
 }
 
 /** Reads and parses a bundle's MCP declarations, refusing an unsafe source file. */
@@ -950,6 +955,7 @@ async function planNativeTarget(options: {
 
   const reservedDestinations = new Set<string>();
   const targetRoot = repoRelPathOf(options.repoRoot, destinationDir);
+  assertRepoRelativeWritePath(targetRoot);
 
   if (!fs.existsSync(destinationDir)) {
     options.toolPlan.ownedDirectories.add(targetRoot);
@@ -964,13 +970,9 @@ async function planNativeTarget(options: {
     }
 
     const destinationPath = path.join(destinationDir, nativeRelativePath);
-    const resolveFileConflict =
-      item.kind === "directory"
-        ? createItemScopedConflictResolver({
-            itemRelativePath: nativeRelativePath,
-            resolveFileConflict: options.resolveFileConflict,
-          })
-        : options.resolveFileConflict;
+    assertRepoRelativeWritePath(
+      repoRelPathOf(options.repoRoot, destinationPath),
+    );
 
     if (item.kind === "directory") {
       if (item.resolvedRef?.description !== undefined) {
@@ -988,14 +990,12 @@ async function planNativeTarget(options: {
           reservedDestinations,
           claimedWriteTargets: options.claimedWriteTargets,
           assertSafeWriteTarget: options.assertSafeWriteTarget,
-          resolveFileConflict: createItemScopedConflictResolver({
-            itemRelativePath: firstTranslatedPathSegment({
-              translated,
-              pathLayout: options.pathLayout,
-              toolName: options.toolName,
-              targetRoot,
-              fallback: nativeRelativePath,
-            }),
+          resolveFileConflict: createTranslatedItemConflictResolver({
+            translated,
+            pathLayout: options.pathLayout,
+            toolName: options.toolName,
+            targetRoot,
+            fallback: nativeRelativePath,
             resolveFileConflict: options.resolveFileConflict,
           }),
           targetRoot,
@@ -1012,7 +1012,10 @@ async function planNativeTarget(options: {
         claimedWriteTargets: options.claimedWriteTargets,
         repoRoot: options.repoRoot,
         assertSafeWriteTarget: options.assertSafeWriteTarget,
-        resolveFileConflict,
+        resolveFileConflict: createItemScopedConflictResolver({
+          itemRelativePath: nativeRelativePath,
+          resolveFileConflict: options.resolveFileConflict,
+        }),
       });
       continue;
     }
@@ -1032,14 +1035,12 @@ async function planNativeTarget(options: {
         reservedDestinations,
         claimedWriteTargets: options.claimedWriteTargets,
         assertSafeWriteTarget: options.assertSafeWriteTarget,
-        resolveFileConflict: createItemScopedConflictResolver({
-          itemRelativePath: firstTranslatedPathSegment({
-            translated,
-            pathLayout: options.pathLayout,
-            toolName: options.toolName,
-            targetRoot,
-            fallback: nativeRelativePath,
-          }),
+        resolveFileConflict: createTranslatedItemConflictResolver({
+          translated,
+          pathLayout: options.pathLayout,
+          toolName: options.toolName,
+          targetRoot,
+          fallback: nativeRelativePath,
           resolveFileConflict: options.resolveFileConflict,
         }),
         targetRoot,
@@ -1056,7 +1057,7 @@ async function planNativeTarget(options: {
       claimedWriteTargets: options.claimedWriteTargets,
       repoRoot: options.repoRoot,
       assertSafeWriteTarget: options.assertSafeWriteTarget,
-      resolveFileConflict,
+      resolveFileConflict: options.resolveFileConflict,
     });
   }
 }
@@ -1124,6 +1125,22 @@ function firstTranslatedPathSegment(options: {
   return slashIndex === -1 ? relativePath : relativePath.slice(0, slashIndex);
 }
 
+function createTranslatedItemConflictResolver(options: {
+  translated: Record<string, string>;
+  pathLayout: ToolMaterializationLayout;
+  toolName: ToolName;
+  targetRoot: string;
+  fallback: string;
+  resolveFileConflict:
+    | ((conflictPath: string) => Promise<FileConflictResolution>)
+    | undefined;
+}): ((conflictPath: string) => Promise<FileConflictResolution>) | undefined {
+  return createItemScopedConflictResolver({
+    itemRelativePath: firstTranslatedPathSegment(options),
+    resolveFileConflict: options.resolveFileConflict,
+  });
+}
+
 function createItemScopedConflictResolver(options: {
   itemRelativePath: string;
   resolveFileConflict:
@@ -1172,23 +1189,27 @@ function previewNativeTargetWriteTargets(options: {
     return [];
   }
 
+  assertRepoRelativeWritePath(repoRelPathOf(options.repoRoot, destinationDir));
+
+  const toRepoRelative = (absolutePath: string): string => {
+    const repoRelPath = repoRelPathOf(options.repoRoot, absolutePath);
+    assertRepoRelativeWritePath(repoRelPath);
+    return repoRelPath;
+  };
+
   return listNativeTargetItems(options).flatMap((item) => {
     if (item.resolvedRef?.description !== undefined) {
-      return Object.keys(
-        translateCanonicalTargetItem({
-          item,
-          toolName: options.toolName,
-          targetName: options.targetName,
-        }),
-      ).map((origRelPath) =>
-        path.relative(
-          options.repoRoot,
-          pathLayoutPath(
-            options.pathLayout,
-            options.toolName,
-            origRelPath,
-            options.repoRoot,
-          ),
+      const translated = translateCanonicalTargetItem({
+        item,
+        toolName: options.toolName,
+        targetName: options.targetName,
+      });
+
+      return Object.keys(translated).map((origRelPath) =>
+        remapTranslatedRepoRelPath(
+          options.pathLayout,
+          options.toolName,
+          origRelPath,
         ),
       );
     }
@@ -1202,32 +1223,14 @@ function previewNativeTargetWriteTargets(options: {
 
     if (item.kind === "directory") {
       return listRelativeFiles(sourcePath).map((relativePath) =>
-        path.relative(
-          options.repoRoot,
+        toRepoRelative(
           path.join(destinationDir, nativeRelativePath, relativePath),
         ),
       );
     }
 
-    return [
-      path.relative(
-        options.repoRoot,
-        path.join(destinationDir, nativeRelativePath),
-      ),
-    ];
+    return [toRepoRelative(path.join(destinationDir, nativeRelativePath))];
   });
-}
-
-function pathLayoutPath(
-  pathLayout: ToolMaterializationLayout,
-  toolName: ToolName,
-  repoRelativePath: string,
-  repoRoot: string,
-): string {
-  return path.join(
-    repoRoot,
-    remapTranslatedRepoRelPath(pathLayout, toolName, repoRelativePath),
-  );
 }
 
 function listNativeTargetItems(options: {
@@ -1723,14 +1726,12 @@ async function planCanonicalTarget(options: {
     const translated = translateCanonicalTargetItem({ ...options, item });
     const itemResolveFileConflict =
       options.targetName === "skills"
-        ? createItemScopedConflictResolver({
-            itemRelativePath: firstTranslatedPathSegment({
-              translated,
-              pathLayout: options.pathLayout,
-              toolName: options.toolName,
-              targetRoot,
-              fallback: item.itemName,
-            }),
+        ? createTranslatedItemConflictResolver({
+            translated,
+            pathLayout: options.pathLayout,
+            toolName: options.toolName,
+            targetRoot,
+            fallback: item.itemName,
             resolveFileConflict: options.resolveFileConflict,
           })
         : options.resolveFileConflict;

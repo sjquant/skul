@@ -703,12 +703,8 @@ function skillDirectoryPath(tool: SkillTool, name: string): string {
 }
 
 function safePathSegment(name: string): string {
-  const sanitized = Array.from(name, (character) =>
-    character.charCodeAt(0) < 0x20 || '<>:"/\\|?*'.includes(character)
-      ? "-"
-      : character,
-  )
-    .join("")
+  const sanitized = name
+    .replace(/[\p{Cc}<>:"/\\|?*]/gu, "-")
     .replace(/[. ]+$/g, "");
 
   if (sanitized === "") {
