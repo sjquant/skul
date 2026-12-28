@@ -887,14 +887,14 @@ function subtractTomlBlock(options: {
   existingContent: string;
   tablePrefix: string;
   serverNames: string[];
-  displacedServers?: McpDisplacedServers;
+  displacedServers: ReadonlyMap<string, McpDisplacedServer>;
 }): McpSubtractResult {
   const document = normalizeTomlLineEndings(options.existingContent);
   let { before, blockBody, after } = splitTomlBlock(document.content);
   const tables = parseTomlBlockTables(blockBody, options.tablePrefix);
 
   for (const serverName of options.serverNames) {
-    const displaced = options.displacedServers?.[serverName];
+    const displaced = options.displacedServers.get(serverName);
 
     if (displaced && displaced.format !== "toml") {
       throw new Error(
@@ -957,7 +957,17 @@ function subtractTomlBlock(options: {
 
     if (replacedAfter) {
       after = replacedAfter.content;
+      continue;
     }
+
+    const declarations = collectTomlServerDeclarations(
+      `${before}\n${after}`,
+      options.tablePrefix,
+    );
+    if (declarations.opaque || declarations.names.has(serverName)) {
+      throw new Error(`Cannot safely restore MCP server ${serverName}`);
+    }
+    after = [after, displaced.content].filter(Boolean).join("\n\n");
   }
 
   const remainingBlock =
@@ -1023,7 +1033,7 @@ function parseTomlBlockTables(
   blockBody: string,
   tablePrefix: string,
 ): Record<string, string> {
-  const tables: Record<string, string> = {};
+  const tables: Record<string, string> = Object.create(null);
   let currentName: string | undefined;
   let currentLines: string[] = [];
 
@@ -1154,7 +1164,7 @@ function collectTomlServerDeclarations(
         continue;
       }
 
-      const header = matchTomlTableHeader(trimmedLine);
+      const header = readTopLevelTomlHeader(trimmedLine);
 
       if (header !== null) {
         inRoot = false;
@@ -1188,7 +1198,18 @@ function collectTomlServerDeclarations(
     scanTomlLineState(line, state);
   }
 
+  if (state.depth !== 0 || state.multilineDelimiter !== null) {
+    throw new Error("Incomplete TOML value in MCP configuration");
+  }
   return { names, opaque };
+}
+
+function readTopLevelTomlHeader(line: string): string[] | null {
+  const header = matchTomlTableHeader(line);
+  if (line.startsWith("[") && !header) {
+    throw new Error("Cannot safely read TOML table header");
+  }
+  return header;
 }
 
 function parseTomlKeySegments(
@@ -1281,7 +1302,7 @@ function findTomlServerTableRange(
         break;
       }
 
-      const header = matchTomlTableHeader(trimmedLine);
+      const header = readTopLevelTomlHeader(trimmedLine);
 
       if (header !== null) {
         const belongs =
@@ -1416,7 +1437,7 @@ function hasTomlServerHeaderMatching(
         continue;
       }
 
-      const header = matchTomlTableHeader(trimmedLine);
+      const header = readTopLevelTomlHeader(trimmedLine);
 
       if (
         isMatchingIndex(index) &&
@@ -1655,15 +1676,7 @@ export interface McpSubtractResult {
   emptied: boolean;
 }
 
-/**
- * Removes the servers one bundle owns from a tool's MCP configuration.
- *
- * The result is always content to write back: other servers and unrelated
- * settings living in the same document survive, so removing one bundle never
- * discards another bundle's servers or a user's own tool configuration. Whether
- * the emptied document is deleted instead is the caller's decision, because
- * only the caller knows whether Skul created the file.
- */
+/** Removes owned servers and restores displaced entries. The caller decides whether to delete an empty file. */
 export function subtractMcpConfigServers(options: {
   toolName: ToolName;
   existingContent: string;
@@ -1674,46 +1687,42 @@ export function subtractMcpConfigServers(options: {
   const dialect = requireDialect(options.toolName);
   const label = describeConfig(options.toolName, options.configPath);
 
+  const displacedServers = new Map(
+    Object.entries(options.displacedServers ?? {}),
+  );
   if (dialect.format === "toml") {
     return subtractTomlBlock({
       existingContent: options.existingContent,
       tablePrefix: dialect.serversKey,
       serverNames: options.serverNames,
-      displacedServers: options.displacedServers,
+      displacedServers,
     });
   }
 
   const document = parseExistingDocument(options.existingContent, label);
   const container = readJsonServerContainer(document, dialect, label);
   const existingServers = readServersObject(container, dialect, label);
-  const remainingServers = Object.fromEntries(
-    Object.entries(existingServers).flatMap(([serverName, value]) => {
-      if (!options.serverNames.includes(serverName)) {
-        return [[serverName, value]];
-      }
+  const remainingServers = new Map(Object.entries(existingServers));
+  for (const name of options.serverNames) {
+    const displaced = displacedServers.get(name);
+    if (!displaced) {
+      remainingServers.delete(name);
+      continue;
+    }
+    if (displaced.format !== "json") {
+      throw new Error(
+        `Stored displaced server "${name}" is not a JSON declaration`,
+      );
+    }
+    remainingServers.set(name, displaced.value);
+  }
 
-      const displaced = options.displacedServers?.[serverName];
-
-      if (!displaced) {
-        return [];
-      }
-
-      if (displaced.format !== "json") {
-        throw new Error(
-          `Stored displaced server "${serverName}" is not a JSON declaration`,
-        );
-      }
-
-      return [[serverName, displaced.value]];
-    }),
-  );
-
-  if (Object.keys(remainingServers).length > 0) {
+  if (remainingServers.size > 0) {
     return {
       content: formatDocument(
         setJsonServerContainer(document, dialect, {
           ...container,
-          [dialect.serversKey]: remainingServers,
+          [dialect.serversKey]: Object.fromEntries(remainingServers),
         }),
       ),
       emptied: false,
@@ -1763,10 +1772,10 @@ export function extractMcpOverlay(options: {
     const declaredEntries: Array<[string, Record<string, unknown>]> = [];
 
     for (const serverName of serverNames) {
-      const fields = Object.hasOwn(tables, serverName)
-        ? tables[serverName]
-        : (readTomlServerFields(before, dialect.serversKey, serverName) ??
-          readTomlServerFields(after, dialect.serversKey, serverName));
+      const fields =
+        tables[serverName] ??
+        readTomlServerFields(before, dialect.serversKey, serverName) ??
+        readTomlServerFields(after, dialect.serversKey, serverName);
 
       if (!fields) {
         return null;
@@ -1834,7 +1843,7 @@ function parseTomlBlockValues(
   tablePrefix: string,
 ): Record<string, Record<string, unknown>> | null {
   const tables = parseTomlBlockTables(blockBody, tablePrefix);
-  const parsed: Record<string, Record<string, unknown>> = {};
+  const parsed: Record<string, Record<string, unknown>> = Object.create(null);
 
   for (const [serverName, table] of Object.entries(tables)) {
     const fields = parseTomlTableValues(table, tablePrefix, serverName);
@@ -1978,7 +1987,16 @@ function readTomlString(reader: TomlReader, quote: '"' | "'"): string | null {
       reader.index += 1;
 
       try {
-        return JSON.parse(encoded) as string;
+        const normalized = encoded.replace(
+          /\\\\|\\U([0-9a-fA-F]{8})/g,
+          (match, hex) =>
+            hex
+              ? JSON.stringify(
+                  String.fromCodePoint(Number.parseInt(hex, 16)),
+                ).slice(1, -1)
+              : match,
+        );
+        return JSON.parse(normalized) as string;
       } catch {
         return null;
       }

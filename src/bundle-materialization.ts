@@ -547,6 +547,7 @@ async function planBundleMaterialization(
     Array.from(plans.values()).flatMap((toolPlan) => toolPlan.writes),
   );
 
+  assertMcpTargetsUnchanged(options.repoRoot, plannedMcpWrites);
   return { tools: plans, symlinks };
 }
 
@@ -639,6 +640,23 @@ function assertPlannedWritePathCollisions(
 
     if (!existingFile) {
       files.set(foldedPath, entry);
+    }
+  }
+}
+
+function assertMcpTargetsUnchanged(
+  repoRoot: string,
+  plans: Map<ToolName, PlannedMcpWrite>,
+): void {
+  for (const { repoRelPath, existingContent } of plans.values()) {
+    if (
+      findSymlinkInPath(repoRoot, repoRelPath) ||
+      readExistingMcpConfig(repoAbsPath(repoRoot, repoRelPath), repoRelPath) !==
+        existingContent
+    ) {
+      throw new Error(
+        `MCP configuration changed during planning: ${repoRelPath}. Retry the command.`,
+      );
     }
   }
 }
@@ -890,8 +908,7 @@ interface PlannedMcpWrite {
   content: string;
   serverNames: string[];
   displacedServers: McpDisplacedServers;
-  /** True when Skul is bringing the file into existence, and so owns it. */
-  created: boolean;
+  existingContent: string | null;
 }
 
 /**
@@ -1038,7 +1055,7 @@ async function planMcpTargetWrites(options: {
       content: merged.content,
       serverNames: merged.serverNames,
       displacedServers: finalDisplacedServers,
-      created: existingContent === null,
+      existingContent,
     });
   }
 
@@ -1081,7 +1098,7 @@ export async function prepareMcpServerConflictResolver(options: {
     options.scope.pathLayout ?? PROJECT_TOOL_MATERIALIZATION_LAYOUT;
   const toolEntries = selectedMaterializationToolEntries(options.scope);
 
-  await planMcpTargetWrites({
+  const plans = await planMcpTargetWrites({
     bundleDir: options.scope.bundleDir,
     repoRoot: options.scope.repoRoot,
     mcpSources: mcpSourcesFromToolEntries(toolEntries),
@@ -1100,6 +1117,7 @@ export async function prepareMcpServerConflictResolver(options: {
       : {}),
   });
 
+  assertMcpTargetsUnchanged(options.scope.repoRoot, plans);
   return cachedResolver;
 }
 
@@ -1198,8 +1216,14 @@ async function foldMcpWriteIntoToolPlan(options: {
   claimedWriteTargets: Map<string, PlannedFileWrite>;
   assertSafeWriteTarget?: (repoRelativePath: string) => void;
 }): Promise<void> {
-  const { repoRelPath, content, serverNames, displacedServers, created } =
-    options.plannedWrite;
+  const {
+    repoRelPath,
+    content,
+    serverNames,
+    displacedServers,
+    existingContent,
+  } = options.plannedWrite;
+  const created = existingContent === null;
 
   await planTranslatedFile({
     repoRelPath,

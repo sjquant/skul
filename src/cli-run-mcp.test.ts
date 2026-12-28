@@ -1035,6 +1035,34 @@ describe("skul add with an Agent Plugins mcp.json", () => {
     expect(readJson(path.join(cwd, ".mcp.json"))).toEqual(existing);
   });
 
+  it("preserves edits made while choosing a replacement MCP server", async () => {
+    // Given a collision in an untracked configuration
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    const file = path.join(cwd, ".mcp.json");
+    writeMcpBundle(homeDir);
+    fs.writeFileSync(file, '{"mcpServers":{"docs":{"command":"old"}}}');
+    const edited = '{"mcpServers":{"docs":{"command":"edited"}}}';
+
+    // When the file changes during the prompt
+    const prompts = createPromptClientStub({
+      resolveMcpServerConflict: async () => {
+        fs.writeFileSync(file, edited);
+        return { action: "use-bundle" };
+      },
+    });
+
+    // Then installation stops without overwriting the edit
+    await expect(
+      run(["add", SOURCE, BUNDLE, "--agent", "claude-code"], {
+        homeDir,
+        cwd,
+        prompts,
+      }),
+    ).rejects.toThrow(/MCP configuration changed/);
+    expect(fs.readFileSync(file, "utf8")).toBe(edited);
+  });
+
   it("restores a displaced JSON server when the bundle is removed", async () => {
     // Given a user configuration that already declares the "docs" server
     const homeDir = createHomeDir();
@@ -1167,6 +1195,37 @@ describe("skul add with an Agent Plugins mcp.json", () => {
     expect(readMcpServers(configPath).docs).toMatchObject({
       command: "user-docs",
     });
+  });
+
+  it("defers Codex restoration while its configuration directory is a symlink", async () => {
+    // Given an install that displaced a private server
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    const options = { homeDir, cwd, prompts: createPromptClientStub() };
+    writeMcpBundle(homeDir);
+    const directory = path.join(cwd, ".codex");
+    const file = path.join(directory, "config.toml");
+    fs.mkdirSync(directory);
+    const original = '[mcp_servers.docs]\ncommand = "private"\n';
+    fs.writeFileSync(file, original);
+    await run(["add", SOURCE, BUNDLE, "--agent", "codex", "-y"], options);
+
+    // When the project directory points outside the repository during removal
+    const outside = createHomeDir();
+    const otherFile = path.join(outside, "config.toml");
+    fs.writeFileSync(otherFile, 'model = "keep"\n');
+    fs.renameSync(directory, `${directory}-saved`);
+    fs.symlinkSync(outside, directory, "dir");
+    await runWithoutConsoleWarnings(() =>
+      run(["remove", BUNDLE, "-y"], options),
+    );
+
+    // Then the outside file stays untouched and the backup remains available
+    expect(fs.readFileSync(otherFile, "utf8")).toBe('model = "keep"\n');
+    fs.unlinkSync(directory);
+    fs.renameSync(`${directory}-saved`, directory);
+    await run(["remove", BUNDLE, "-y"], options);
+    expect(fs.readFileSync(file, "utf8")).toBe(original);
   });
 
   it("restores a displaced Codex server when the bundle is removed", async () => {
@@ -1639,8 +1698,8 @@ describe("skul add with an Agent Plugins mcp.json", () => {
     expect(config).toContain('[mcp_servers.beta]\ncommand = "b"');
   });
 
-  it("restores a displaced server when pending MCP cleanup is retried", async () => {
-    // Given a bundle displaced docs and MCP removal could not parse the config
+  it("restores a displaced server after a missing configuration is recreated empty", async () => {
+    // Given a bundle displaced docs and MCP removal found the configuration missing
     const homeDir = createHomeDir();
     const cwd = createRepository();
     const configPath = path.join(cwd, ".mcp.json");
@@ -1660,8 +1719,7 @@ describe("skul add with an Agent Plugins mcp.json", () => {
         resolveMcpServerConflict: async () => ({ action: "use-bundle" }),
       }),
     });
-    const validConfig = fs.readFileSync(configPath, "utf8");
-    fs.writeFileSync(configPath, "{ broken");
+    fs.unlinkSync(configPath);
 
     // When MCP removal fails and a later apply retries the cleanup
     const removed = await runWithoutConsoleWarnings(() =>
@@ -1678,7 +1736,7 @@ describe("skul add with an Agent Plugins mcp.json", () => {
       prompts: createPromptClientStub(),
     });
     expect(pendingStatus).not.toContain("user-docs");
-    fs.writeFileSync(configPath, validConfig);
+    fs.writeFileSync(configPath, '{"mcpServers":{}}');
     await run(["apply", "-y"], {
       homeDir,
       cwd,

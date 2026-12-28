@@ -7983,7 +7983,7 @@ function releaseManagedMcpServers(options: {
     // Ownership remains recorded so a later remove, reset, or apply can retry.
     let result: McpSubtractResult | null;
     try {
-      result = subtractOwnedMcpServers(targetPath, ownership);
+      result = subtractOwnedMcpServers(options.repoRoot, ownership);
     } catch (error) {
       reportCommandWarning(
         `[skul] Leaving ${relativePath} untouched: ${
@@ -10274,26 +10274,30 @@ function canSubtractOwnedMcpServers(
   ownership: McpServerOwnership,
 ): boolean {
   try {
-    subtractOwnedMcpServers(
-      path.join(repoRoot, ...ownership.path.split("/")),
-      ownership,
-    );
+    subtractOwnedMcpServers(repoRoot, ownership);
     return true;
   } catch {
     return false;
   }
 }
 
-/**
- * Computes the content left once an ownership's servers are subtracted, or null
- * when the file is already gone. Throws when the file cannot be read as MCP
- * configuration.
- */
 function subtractOwnedMcpServers(
-  targetPath: string,
+  repoRoot: string,
   ownership: McpServerOwnership,
 ): McpSubtractResult | null {
-  if (!fs.existsSync(targetPath)) return null;
+  const link = findSymlinkInPath(repoRoot, ownership.path);
+  if (link) {
+    throw new Error(`MCP configuration path must not be a symlink: ${link}`);
+  }
+  const targetPath = path.join(repoRoot, ...ownership.path.split("/"));
+  if (!fs.existsSync(targetPath)) {
+    if (Object.keys(ownership.displaced_servers ?? {}).length) {
+      throw new Error(
+        "Recreate the missing configuration to restore displaced MCP servers",
+      );
+    }
+    return null;
+  }
   return subtractMcpConfigServers({
     toolName: ownership.tool,
     existingContent: fs.readFileSync(targetPath, "utf8"),
