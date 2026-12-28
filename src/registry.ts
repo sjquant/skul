@@ -5,7 +5,7 @@ import {
   type BundleItemSelector,
   normalizeBundleItemSelector,
 } from "./bundle-items";
-import { pathDepth } from "./fs-utils";
+import { pathDepth, writeFileAtomic } from "./fs-utils";
 import {
   type McpDisplacedServers,
   parseMcpDisplacedServers,
@@ -220,10 +220,13 @@ export function writeRegistryFile(
   registryFile: string,
   registry: Registry,
 ): void {
-  fs.mkdirSync(path.dirname(registryFile), { recursive: true });
-  fs.writeFileSync(
+  const stateDirectory = path.dirname(registryFile);
+  fs.mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
+  fs.chmodSync(stateDirectory, 0o700);
+  writeFileAtomic(
     registryFile,
     `${JSON.stringify(sortRegistry(registry), null, 2)}\n`,
+    0o600,
   );
 }
 

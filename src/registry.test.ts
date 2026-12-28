@@ -1307,6 +1307,47 @@ describe("pending MCP cleanup", () => {
     fs.rmSync(homeDir, { recursive: true, force: true });
   });
 
+  it("preserves displaced MCP servers through clone, write and read", () => {
+    // Given a bundle with displaced servers in both tool state and pending cleanup
+    const displaced = {
+      docs: { format: "json", value: { command: "user-own" } },
+    };
+    const bundle = {
+      tools: {
+        "claude-code": {
+          files: [".mcp.json"],
+          mcp_servers: { ".mcp.json": ["docs"] },
+          mcp_displaced_servers: { ".mcp.json": displaced },
+        },
+      },
+      pending_mcp_cleanup: [
+        {
+          tool: "claude-code",
+          path: ".mcp.json",
+          servers: ["docs"],
+          displaced_servers: displaced,
+        },
+      ],
+    };
+    // When the registry is parsed, cloned, written and read back
+    const parsed = parseRegistry(registryWithBundle(bundle));
+    const cloned = upsertRepoState(
+      parsed,
+      REPO_FINGERPRINT,
+      parsed.repos[REPO_FINGERPRINT]!,
+    );
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "skul-registry-"));
+    const file = path.join(homeDir, "registry.json");
+    writeRegistryFile(file, cloned);
+    // Then both displaced maps survive
+    expect(
+      readRegistryFile(file).worktrees[WORKTREE_ID]!.materialized_state.bundles[
+        "react-expert"
+      ],
+    ).toEqual(bundle);
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  });
+
   it.each([
     { tool: "claude-code", path: "/outside.json", servers: ["docs"] },
     { tool: "claude-code", path: "../outside.json", servers: ["docs"] },
@@ -1321,5 +1362,24 @@ describe("pending MCP cleanup", () => {
         registryWithBundle({ tools: {}, pending_mcp_cleanup: [ownership] }),
       ),
     ).toThrowError(/pending_mcp_cleanup/);
+  });
+});
+
+describe("registry file permissions", () => {
+  it("writes the registry and state directory with private permissions", () => {
+    // Given a permissive existing state directory
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "skul-registry-"));
+    const stateDir = path.join(homeDir, ".skul");
+    const file = path.join(stateDir, "registry.json");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.chmodSync(stateDir, 0o755);
+
+    // When the registry is written
+    writeRegistryFile(file, createEmptyRegistry());
+
+    // Then both the directory and registry file are private
+    expect(fs.statSync(stateDir).mode & 0o777).toBe(0o700);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    fs.rmSync(homeDir, { recursive: true, force: true });
   });
 });

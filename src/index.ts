@@ -7015,6 +7015,40 @@ async function planTrackedMcpShadows(options: {
           ),
         )
       : [];
+    const otherOverlayOwners = new Map<string, string>();
+
+    for (const overlay of options.existingShadowedFiles[filePath]?.overlays ??
+      []) {
+      if (
+        overlay.bundle === options.bundleName ||
+        overlay.tool !== toolName ||
+        overlay.strategy !== "merge"
+      ) {
+        continue;
+      }
+
+      const servers = parseRenderedMcpServers(
+        overlay.overlay,
+        `shadow overlay for ${filePath}`,
+      );
+
+      for (const serverName of Object.keys(servers)) {
+        if (!otherOverlayOwners.has(serverName)) {
+          otherOverlayOwners.set(serverName, overlay.bundle);
+        }
+      }
+    }
+
+    for (const serverName of Object.keys(renderedServers)) {
+      const owner = otherOverlayOwners.get(serverName);
+
+      if (owner) {
+        throw new Error(
+          `MCP server "${serverName}" is declared by both ${owner} and ${options.bundleName} in ${filePath}.\nSkul will not let one bundle replace another's server: rename or remove one of those entries.`,
+        );
+      }
+    }
+
     const collisions = new Set(
       findMcpServerCollisions({
         toolName,
@@ -7580,13 +7614,6 @@ function flattenBundleState(
   };
 }
 
-/**
- * The MCP servers a bundle already holds, for a re-materialization to replace.
- *
- * Materialization looks these up by configuration path, so the shape it wants
- * is not the one a removal wants; converting here keeps that difference out of
- * every caller that re-applies a bundle.
- */
 /** The MCP servers and displaced entries a bundle holds for a refresh. */
 function ownedMcpMaterialization(bundleState?: MaterializedBundleState): {
   servers: Record<string, string[]>;

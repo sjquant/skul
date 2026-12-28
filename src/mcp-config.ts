@@ -465,11 +465,15 @@ export function findMcpServerCollisions(options: {
     );
     const outsideBlock = `${before}\n${after}`;
     const blockTables = parseTomlBlockTables(blockBody, dialect.serversKey);
+    const declarations = collectTomlServerDeclarations(
+      outsideBlock,
+      dialect.serversKey,
+    );
 
     return serverNames.filter((serverName) =>
       isMcpServerCollision(
         owned.has(serverName),
-        declaresTomlTable(outsideBlock, dialect.serversKey, serverName) ||
+        declarations.names.has(serverName) ||
           Object.hasOwn(blockTables, serverName),
       ),
     );
@@ -594,12 +598,8 @@ function describeConfig(toolName: ToolName, configPath?: string): string {
 }
 
 /**
- * Rewrites the Skul-managed block of a TOML config, leaving everything outside
- * it byte-for-byte identical.
- *
- * A server the user already declares outside the block would become a duplicate
- * TOML table, which makes the whole config unparseable for the tool, so that
- * collision is refused rather than written.
+ * Rewrites the Skul-managed block of a TOML config and optionally replaces a
+ * conflicting user table in place. Unrelated text stays unchanged.
  */
 function mergeTomlBlock(options: {
   existingContent: string;
@@ -611,6 +611,10 @@ function mergeTomlBlock(options: {
 }): McpMergeResult {
   let { before, blockBody, after } = splitTomlBlock(options.existingContent);
   const blockTables = parseTomlBlockTables(blockBody, options.tablePrefix);
+  const declarations = collectTomlServerDeclarations(
+    `${before}\n${after}`,
+    options.tablePrefix,
+  );
   const blockEntries: Array<[string, string]> = [];
   const displacedEntries: Array<[string, McpDisplacedServer]> = [];
   const serverNames: string[] = [];
@@ -619,6 +623,12 @@ function mergeTomlBlock(options: {
     if (!/^[A-Za-z0-9_.-]+$/.test(serverName)) {
       throw new Error(
         `MCP server name "${serverName}" cannot be written to a TOML configuration.\nUse only letters, digits, hyphens, underscores, and periods.`,
+      );
+    }
+
+    if (declarations.opaque) {
+      throw new Error(
+        `MCP configuration ${options.label} declares ${options.tablePrefix} as an inline table.\nSkul cannot safely inspect or update it; use [${options.tablePrefix}] or [${options.tablePrefix}.<name>] tables instead.`,
       );
     }
 
@@ -673,6 +683,26 @@ function mergeTomlBlock(options: {
       delete blockTables[serverName];
       serverNames.push(serverName);
       continue;
+    }
+
+    if (declarations.names.has(serverName)) {
+      if (!owned) {
+        const resolution = options.conflictResolutions?.[serverName];
+
+        if (!resolution) {
+          throw new Error(
+            `MCP server "${serverName}" is already declared in ${options.label} outside Skul's managed block.\nSkul will not create a duplicate [${options.tablePrefix}.${serverName}] table: rename or remove that entry, or the one in the bundle.`,
+          );
+        }
+
+        if (resolution === "keep-existing") {
+          continue;
+        }
+      }
+
+      throw new Error(
+        `MCP server "${serverName}" is declared in ${options.label} in a form Skul cannot safely replace.\nUse a [${options.tablePrefix}.${serverName}] table or remove the conflicting entry first.`,
+      );
     }
 
     if (isMcpServerCollision(owned, Object.hasOwn(blockTables, serverName))) {
@@ -939,22 +969,100 @@ function matchTomlTableHeader(line: string): string[] | null {
   }
 }
 
-/**
- * Detects an existing `[prefix.name]` table, however it is spelled.
- *
- * The name must be a whole segment: `[mcp_servers.docs-legacy]` is a different
- * server from `docs` and must not read as a collision, while
- * `[mcp_servers.docs.env]` is part of `docs` and must.
- */
-function declaresTomlTable(
+interface TomlServerDeclarations {
+  names: Set<string>;
+  opaque: boolean;
+}
+
+function collectTomlServerDeclarations(
   content: string,
   tablePrefix: string,
-  serverName: string,
-): boolean {
-  return (
-    findTomlServerTableRange(content.split("\n"), tablePrefix, serverName) !==
-    null
-  );
+): TomlServerDeclarations {
+  const names = new Set<string>();
+  const state: TomlScanState = { depth: 0, multilineDelimiter: null };
+  let currentTable: string[] | null = null;
+  let inRoot = true;
+  let opaque = false;
+
+  for (const line of content.split("\n")) {
+    const atTopLevel = state.depth === 0 && state.multilineDelimiter === null;
+
+    if (atTopLevel) {
+      const trimmedLine = line.trim();
+
+      if (trimmedLine.startsWith("[[")) {
+        inRoot = false;
+        currentTable = null;
+        continue;
+      }
+
+      const header = matchTomlTableHeader(trimmedLine);
+
+      if (header !== null) {
+        inRoot = false;
+        currentTable = header;
+
+        if (header.length >= 2 && header[0] === tablePrefix) {
+          names.add(header[1]);
+        }
+        continue;
+      }
+
+      const keySegments = parseTomlDottedKeySegments(line);
+
+      if (keySegments) {
+        if (inRoot && keySegments[0] === tablePrefix) {
+          if (keySegments.length === 1) {
+            opaque = true;
+          } else {
+            names.add(keySegments[1]);
+          }
+        } else if (
+          !inRoot &&
+          currentTable?.length === 1 &&
+          currentTable[0] === tablePrefix
+        ) {
+          names.add(keySegments[0]);
+        }
+      }
+    }
+
+    scanTomlLineState(line, state);
+  }
+
+  return { names, opaque };
+}
+
+function parseTomlDottedKeySegments(line: string): string[] | null {
+  const source = stripTomlComment(line).trim();
+
+  if (source === "") {
+    return null;
+  }
+
+  const reader: TomlReader = { source, index: 0 };
+  const segments: string[] = [];
+
+  for (;;) {
+    skipTomlWhitespace(reader);
+    const key = readTomlKey(reader);
+
+    if (key === null) {
+      return null;
+    }
+
+    segments.push(key);
+    skipTomlWhitespace(reader);
+
+    const next = reader.source[reader.index];
+
+    if (next === ".") {
+      reader.index += 1;
+      continue;
+    }
+
+    return next === "=" ? segments : null;
+  }
 }
 
 interface TomlScanState {

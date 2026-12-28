@@ -35,18 +35,10 @@ function mergeMcpConfigDocument(options: {
   return mergeRenderedMcpServers({
     toolName: options.toolName,
     renderedServers: renderMcpServers(options),
-    ...(options.existingContent !== undefined
-      ? { existingContent: options.existingContent }
-      : {}),
-    ...(options.ownedServerNames !== undefined
-      ? { ownedServerNames: options.ownedServerNames }
-      : {}),
-    ...(options.conflictResolutions !== undefined
-      ? { conflictResolutions: options.conflictResolutions }
-      : {}),
-    ...(options.configPath !== undefined
-      ? { configPath: options.configPath }
-      : {}),
+    existingContent: options.existingContent,
+    ownedServerNames: options.ownedServerNames,
+    conflictResolutions: options.conflictResolutions,
+    configPath: options.configPath,
   });
 }
 
@@ -1007,6 +999,58 @@ describe("TOML table headers", () => {
     const content = mergeDocs(existing).content;
     expect(content).toContain('instructions = """\n[mcp_servers.docs]\n"""');
     expect(content).toContain('[mcp_servers.docs]\ncommand = "docs"');
+  });
+
+  it.each([
+    '[mcp_servers]\ndocs = { command = "user-own" }\n',
+    'mcp_servers.docs.command = "user-own"\n',
+  ])("refuses an inline or dotted server declaration %j", (existing) => {
+    // Given a valid TOML config declaring "docs" without a server table
+    // When a bundle would add "docs" / Then the collision is refused
+    expect(() => mergeDocs(existing)).toThrow(/"docs" is already declared/);
+  });
+
+  it.each([
+    '[mcp_servers]\ndocs = { command = "user-own" }\n',
+    'mcp_servers.docs.command = "user-own"\n',
+  ])("refuses to replace an unsupported server shape %j", (existing) => {
+    // Given a valid TOML config declaring "docs" in an unsupported shape
+    // When the user chooses the bundle's server / Then Skul fails closed
+    expect(() =>
+      mergeMcpConfigDocument({
+        toolName: "codex",
+        servers: docs,
+        pluginPaths: PLUGIN_PATHS,
+        existingContent: existing,
+        conflictResolutions: { docs: "use-bundle" },
+      }),
+    ).toThrow(/cannot safely replace/);
+  });
+
+  it("keeps an inline server when the user chooses to keep it", () => {
+    // Given a TOML config declaring "docs" as an inline server entry
+    const existing = '[mcp_servers]\ndocs = { command = "user-own" }\n';
+
+    // When the user keeps the existing server
+    const merged = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers: docs,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent: existing,
+      conflictResolutions: { docs: "keep-existing" },
+    });
+
+    // Then the config is unchanged and no server is owned
+    expect(merged.content).toBe(existing);
+    expect(merged.serverNames).toEqual([]);
+  });
+
+  it("refuses an inline mcp_servers root table", () => {
+    // Given a root inline table for mcp_servers
+    const existing = 'mcp_servers = { docs = { command = "user-own" } }\n';
+
+    // When a bundle would add a server / Then Skul fails closed
+    expect(() => mergeDocs(existing)).toThrow(/inline table/);
   });
 });
 
