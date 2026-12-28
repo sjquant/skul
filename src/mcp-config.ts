@@ -651,7 +651,8 @@ function mergeTomlBlock(options: {
   conflictResolutions?: Record<string, McpServerConflictAction>;
   label: string;
 }): McpMergeResult {
-  let { before, blockBody, after } = splitTomlBlock(options.existingContent);
+  const document = normalizeTomlLineEndings(options.existingContent);
+  let { before, blockBody, after } = splitTomlBlock(document.content);
   const blockTables = parseTomlBlockTables(blockBody, options.tablePrefix);
   const declarations = collectTomlServerDeclarations(
     `${before}\n${after}`,
@@ -728,6 +729,18 @@ function mergeTomlBlock(options: {
         ]);
       }
 
+      if (
+        hasDisconnectedTomlServerSubtable(
+          `${before}\n${after}`,
+          options.tablePrefix,
+          serverName,
+        )
+      ) {
+        throw new Error(
+          `MCP server "${serverName}" has subtables separated from its main table in ${options.label}.\nSkul cannot safely replace it; move the subtables next to [${options.tablePrefix}.${serverName}] or choose keep-existing.`,
+        );
+      }
+
       if (replacedBefore) {
         before = replacedBefore.content;
       } else {
@@ -789,10 +802,13 @@ function mergeTomlBlock(options: {
   };
 
   return {
-    content: joinTomlDocument(
-      before,
-      Object.keys(tables).length > 0 ? renderTomlBlock(tables) : "",
-      after,
+    content: applyTomlLineEndings(
+      joinTomlDocument(
+        before,
+        Object.keys(tables).length > 0 ? renderTomlBlock(tables) : "",
+        after,
+      ),
+      document.format,
     ),
     serverNames,
     displacedServers,
@@ -805,7 +821,8 @@ function subtractTomlBlock(options: {
   serverNames: string[];
   displacedServers?: McpDisplacedServers;
 }): McpSubtractResult {
-  let { before, blockBody, after } = splitTomlBlock(options.existingContent);
+  const document = normalizeTomlLineEndings(options.existingContent);
+  let { before, blockBody, after } = splitTomlBlock(document.content);
   const tables = parseTomlBlockTables(blockBody, options.tablePrefix);
 
   for (const serverName of options.serverNames) {
@@ -857,9 +874,38 @@ function subtractTomlBlock(options: {
 
   const remainingBlock =
     Object.keys(tables).length > 0 ? renderTomlBlock(tables) : "";
-  const content = joinTomlDocument(before, remainingBlock, after);
+  const content = applyTomlLineEndings(
+    joinTomlDocument(before, remainingBlock, after),
+    document.format,
+  );
 
   return { content, emptied: content.trim() === "" };
+}
+
+interface TomlDocumentFormat {
+  eol: "\n" | "\r\n";
+  trailingNewlines: number;
+}
+
+function normalizeTomlLineEndings(content: string): {
+  content: string;
+  format: TomlDocumentFormat;
+} {
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  const normalized = content.replace(/\r\n/g, "\n");
+  const trailingNewlines = normalized.match(/\n*$/)?.[0].length ?? 0;
+
+  return { content: normalized, format: { eol, trailingNewlines } };
+}
+
+function applyTomlLineEndings(
+  content: string,
+  format: TomlDocumentFormat,
+): string {
+  const body = content.replace(/\n*$/, "");
+  const withLines = `${body}${"\n".repeat(format.trailingNewlines)}`;
+
+  return format.eol === "\r\n" ? withLines.replace(/\n/g, "\r\n") : withLines;
 }
 
 function splitTomlBlock(content: string): {
@@ -1114,6 +1160,7 @@ function findTomlServerTableRange(
   lines: string[],
   tablePrefix: string,
   serverName: string,
+  startIndex = 0,
 ): { start: number; end: number } | null {
   const state: TomlScanState = {
     depth: 0,
@@ -1122,7 +1169,7 @@ function findTomlServerTableRange(
   let start = -1;
   let lastContentLine = -1;
 
-  for (let index = 0; index < lines.length; index++) {
+  for (let index = startIndex; index < lines.length; index++) {
     const line = lines[index];
     const atTopLevel = state.depth === 0 && state.multilineDelimiter === null;
 
@@ -1181,6 +1228,24 @@ function findTomlServerTableRange(
   }
 
   return { start, end: lastContentLine + 1 };
+}
+
+function hasDisconnectedTomlServerSubtable(
+  content: string,
+  tablePrefix: string,
+  serverName: string,
+): boolean {
+  const lines = content.split("\n");
+  const firstRange = findTomlServerTableRange(lines, tablePrefix, serverName);
+
+  if (!firstRange) {
+    return false;
+  }
+
+  return (
+    findTomlServerTableRange(lines, tablePrefix, serverName, firstRange.end) !==
+    null
+  );
 }
 
 function scanTomlLineState(line: string, state: TomlScanState): void {

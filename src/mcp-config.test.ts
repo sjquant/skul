@@ -782,6 +782,60 @@ describe("server name collisions", () => {
     expect(restored.content).toBe(existingContent);
   });
 
+  it("refuses to replace a TOML server with separated subtables", () => {
+    // Given docs declared in a parent table and a subtable after another table
+    const existingContent =
+      '[mcp_servers.docs]\ncommand = "user-own"\n\n[model]\nname = "x"\n\n[mcp_servers.docs.env]\nTOKEN = "secret"\n';
+
+    // When the bundle chooses its own server / Then Skul fails closed
+    expect(() =>
+      mergeMcpConfigDocument({
+        toolName: "codex",
+        servers: docs,
+        pluginPaths: PLUGIN_PATHS,
+        existingContent,
+        conflictResolutions: { docs: "use-bundle" },
+      }),
+    ).toThrow(/subtables separated/);
+
+    // And keeping existing leaves the config unchanged
+    const kept = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers: docs,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "keep-existing" },
+    });
+    expect(kept.content).toBe(existingContent);
+    expect(kept.serverNames).toEqual([]);
+  });
+
+  it.each([
+    ["CRLF", '# keep me\r\n\r\n[mcp_servers.docs]\r\ncommand = "user-own"\r\n'],
+    [
+      "missing final newline",
+      '# keep me\n\n[mcp_servers.docs]\ncommand = "user-own"',
+    ],
+  ])("restores %s TOML documents byte-for-byte", (_label, existingContent) => {
+    // When the bundle takes over docs and is later removed
+    const merged = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers: docs,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "use-bundle" },
+    });
+    const restored = subtractMcpConfigServers({
+      toolName: "codex",
+      existingContent: merged.content,
+      serverNames: merged.serverNames,
+      displacedServers: merged.displacedServers,
+    });
+
+    // Then the original line endings and trailing newline return exactly
+    expect(restored.content).toBe(existingContent);
+  });
+
   it("restores a displaced TOML server below the managed block byte-for-byte", () => {
     // Given a managed block followed by a user server table
     const existingContent =
