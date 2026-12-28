@@ -862,6 +862,45 @@ describe("server name collisions", () => {
     expect(kept.serverNames).toEqual([]);
   });
 
+  it("refuses to replace a TOML server when the managed block separates its subtable", async () => {
+    // Given docs above the managed block and its subtable below the block
+    const existingContent =
+      '[mcp_servers.docs]\ncommand = "user-own"\n\n# >>> SKUL:MCP BEGIN — managed by skul, do not edit\n[mcp_servers.other]\ncommand = "other"\n# <<< SKUL:MCP END\n\n[mcp_servers.docs.env]\nTOKEN = "secret"\n';
+
+    // When the bundle chooses its own server / Then Skul fails closed
+    expect(() =>
+      mergeMcpConfigDocument({
+        toolName: "codex",
+        servers: docs,
+        pluginPaths: PLUGIN_PATHS,
+        existingContent,
+        conflictResolutions: { docs: "use-bundle" },
+      }),
+    ).toThrow(/subtables separated/);
+
+    // And the conflict prompt does not offer use-bundle
+    const resolver = vi.fn(async () => ({
+      action: "keep-existing" as const,
+    }));
+    const resolutions = await resolveMcpServerConflicts({
+      toolName: "codex",
+      renderedServers: renderMcpServers({
+        toolName: "codex",
+        servers: docs,
+        pluginPaths: PLUGIN_PATHS,
+      }),
+      existingContent,
+      configPath: ".codex/config.toml",
+      resolveMcpServerConflict: resolver,
+    });
+    expect(resolver).toHaveBeenCalledWith({
+      serverName: "docs",
+      configPath: ".codex/config.toml",
+      canUseBundle: false,
+    });
+    expect(resolutions).toEqual({ docs: "keep-existing" });
+  });
+
   it.each([
     ["CRLF", '# keep me\r\n\r\n[mcp_servers.docs]\r\ncommand = "user-own"\r\n'],
     [

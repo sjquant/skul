@@ -582,11 +582,12 @@ function canUseBundleForMcpConflict(options: {
       });
 
   if (replacedBefore || replacedAfter) {
-    return !hasDisconnectedTomlServerSubtable(
-      `${before}\n${after}`,
+    return !hasDisconnectedTomlServerSubtable({
+      before,
+      after,
       tablePrefix,
-      options.serverName,
-    );
+      serverName: options.serverName,
+    });
   }
 
   if (declarations.names.has(options.serverName)) {
@@ -796,11 +797,12 @@ function mergeTomlBlock(options: {
       }
 
       if (
-        hasDisconnectedTomlServerSubtable(
-          `${before}\n${after}`,
-          options.tablePrefix,
+        hasDisconnectedTomlServerSubtable({
+          before,
+          after,
+          tablePrefix: options.tablePrefix,
           serverName,
-        )
+        })
       ) {
         throw new Error(
           `MCP server "${serverName}" has subtables separated from its main table in ${options.label}.\nSkul cannot safely replace it; move the subtables next to [${options.tablePrefix}.${serverName}] or choose keep-existing.`,
@@ -1241,7 +1243,6 @@ function findTomlServerTableRange(
   lines: string[],
   tablePrefix: string,
   serverName: string,
-  startIndex = 0,
 ): { start: number; end: number } | null {
   const state: TomlScanState = {
     depth: 0,
@@ -1250,7 +1251,7 @@ function findTomlServerTableRange(
   let start = -1;
   let lastContentLine = -1;
 
-  for (let index = startIndex; index < lines.length; index++) {
+  for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
     const atTopLevel = state.depth === 0 && state.multilineDelimiter === null;
 
@@ -1331,24 +1332,68 @@ function findTomlServerTableRange(
   return { start, end: lastContentLine + 1 };
 }
 
-function hasDisconnectedTomlServerSubtable(
-  content: string,
-  tablePrefix: string,
-  serverName: string,
-): boolean {
-  const lines = content.split("\n");
-  const firstRange = findTomlServerTableRange(lines, tablePrefix, serverName);
+function hasDisconnectedTomlServerSubtable(options: {
+  before: string;
+  after: string;
+  tablePrefix: string;
+  serverName: string;
+}): boolean {
+  const beforeLines = options.before.split("\n");
+  const afterLines = options.after.split("\n");
+  const beforeRange = findTomlServerTableRange(
+    beforeLines,
+    options.tablePrefix,
+    options.serverName,
+  );
+  const afterRange = beforeRange
+    ? null
+    : findTomlServerTableRange(
+        afterLines,
+        options.tablePrefix,
+        options.serverName,
+      );
 
-  if (!firstRange) {
+  if (!beforeRange && !afterRange) {
     return false;
   }
 
+  if (
+    beforeRange &&
+    hasTomlServerHeaderMatching(
+      beforeLines,
+      options,
+      (index) => index < beforeRange.start || index >= beforeRange.end,
+    )
+  ) {
+    return true;
+  }
+
+  if (
+    afterRange &&
+    hasTomlServerHeaderMatching(
+      afterLines,
+      options,
+      (index) => index < afterRange.start || index >= afterRange.end,
+    )
+  ) {
+    return true;
+  }
+
+  const otherLines = beforeRange ? afterLines : beforeLines;
+
+  return hasTomlServerHeaderMatching(otherLines, options, () => true);
+}
+
+function hasTomlServerHeaderMatching(
+  lines: string[],
+  options: { tablePrefix: string; serverName: string },
+  isMatchingIndex: (index: number) => boolean,
+): boolean {
   const state: TomlScanState = { depth: 0, multilineDelimiter: null };
 
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
     const atTopLevel = state.depth === 0 && state.multilineDelimiter === null;
-    const outsideRange = index < firstRange.start || index >= firstRange.end;
 
     if (atTopLevel) {
       const trimmedLine = line.trim();
@@ -1360,11 +1405,11 @@ function hasDisconnectedTomlServerSubtable(
           : null;
 
         if (
-          outsideRange &&
+          isMatchingIndex(index) &&
           segments &&
           segments.length >= 3 &&
-          segments[0] === tablePrefix &&
-          segments[1] === serverName
+          segments[0] === options.tablePrefix &&
+          segments[1] === options.serverName
         ) {
           return true;
         }
@@ -1374,11 +1419,11 @@ function hasDisconnectedTomlServerSubtable(
       const header = matchTomlTableHeader(trimmedLine);
 
       if (
-        outsideRange &&
+        isMatchingIndex(index) &&
         header !== null &&
         header.length >= 2 &&
-        header[0] === tablePrefix &&
-        header[1] === serverName
+        header[0] === options.tablePrefix &&
+        header[1] === options.serverName
       ) {
         return true;
       }
