@@ -968,6 +968,16 @@ describe("TOML table headers", () => {
     expect(content).toContain("[mcp_servers.docs]");
     expect(content).toContain(header);
   });
+
+  it("ignores a header-like line inside a multiline string", () => {
+    // Given a multiline string that contains what looks like a server header
+    const existing = 'instructions = """\n[mcp_servers.docs]\n"""\n';
+
+    // When a bundle adds "docs" / Then no collision is reported
+    const content = mergeDocs(existing).content;
+    expect(content).toContain('instructions = """\n[mcp_servers.docs]\n"""');
+    expect(content).toContain('[mcp_servers.docs]\ncommand = "docs"');
+  });
 });
 
 describe("extractMcpOverlay", () => {
@@ -998,6 +1008,16 @@ describe("extractMcpOverlay", () => {
     expect(
       extractMcpOverlay({ toolName: "claude-code", content, overlay }),
     ).toBeNull();
+  });
+
+  it("returns a stored TOML overlay declared outside the managed block", () => {
+    // Given a Codex config whose server table was replaced in place
+    const content = '[mcp_servers.docs]\ncommand = "docs-server"\n';
+
+    // When the overlay is read back / Then it matches the stored text
+    expect(extractMcpOverlay({ toolName: "codex", content, overlay })).toBe(
+      JSON.stringify(overlay),
+    );
   });
 
   it("reports a changed JSON declaration as different from the stored overlay", () => {

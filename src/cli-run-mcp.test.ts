@@ -1496,6 +1496,52 @@ describe("skul add with an Agent Plugins mcp.json", () => {
     expect(runGit(cwd, ["status", "--porcelain"]).trim()).toBe("");
   });
 
+  it("reports a resolved tracked Codex collision as active", async () => {
+    // Given a committed Codex config declaring the bundle's server
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundle(homeDir, {
+      mcpServers: { docs: { type: "stdio", command: "docs-server" } },
+    });
+    const committed = '[mcp_servers.docs]\ncommand = "user-docs"\n';
+    fs.mkdirSync(path.join(cwd, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, ".codex", "config.toml"), committed);
+    runGit(cwd, ["add", ".codex/config.toml"]);
+    runGit(cwd, ["commit", "-m", "add codex config"]);
+
+    // When the bundle takes over the committed server
+    await run(["add", SOURCE, BUNDLE, "--agent", "codex"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({
+        resolveMcpServerConflict: async () => ({ action: "use-bundle" }),
+      }),
+    });
+
+    // Then the shadow is applied and status reports it as active and fresh
+    expect(
+      fs.readFileSync(path.join(cwd, ".codex", "config.toml"), "utf8"),
+    ).toContain('command = "docs-server"');
+    const status = JSON.parse(
+      await run(["status", "--json"], {
+        homeDir,
+        cwd,
+        prompts: createPromptClientStub(),
+      }),
+    ) as {
+      worktree: {
+        shadowed_files: Record<
+          string,
+          { overlays: Array<{ active: boolean; overlay_fresh: boolean }> }
+        >;
+      };
+    };
+    expect(
+      status.worktree.shadowed_files[".codex/config.toml"]?.overlays,
+    ).toEqual([expect.objectContaining({ active: true, overlay_fresh: true })]);
+    expect(runGit(cwd, ["status", "--porcelain"]).trim()).toBe("");
+  });
+
   it("merges a second bundle into a tracked MCP configuration another bundle already shadows", async () => {
     // Given a committed MCP config already shadowed by one bundle
     const homeDir = createHomeDir();

@@ -1006,16 +1006,10 @@ function declaresTomlTable(
   tablePrefix: string,
   serverName: string,
 ): boolean {
-  return content.split("\n").some((line) => {
-    const header = matchTomlTableHeader(line);
-
-    return (
-      header !== null &&
-      header.length >= 2 &&
-      header[0] === tablePrefix &&
-      header[1] === serverName
-    );
-  });
+  return (
+    findTomlServerTableRange(content.split("\n"), tablePrefix, serverName) !==
+    null
+  );
 }
 
 interface TomlScanState {
@@ -1379,21 +1373,29 @@ export function extractMcpOverlay(options: {
   const serverNames = Object.keys(options.overlay);
 
   if (dialect.format === "toml") {
-    const tables = parseTomlBlockValues(
-      splitTomlBlock(options.content).blockBody,
-      dialect.serversKey,
-    );
+    const { before, blockBody, after } = splitTomlBlock(options.content);
+    const tables = parseTomlBlockValues(blockBody, dialect.serversKey);
 
-    if (
-      tables === null ||
-      !serverNames.every((serverName) => Object.hasOwn(tables, serverName))
-    ) {
+    if (tables === null) {
       return null;
     }
 
-    const declared = Object.fromEntries(
-      serverNames.map((serverName) => [serverName, tables[serverName]]),
-    );
+    const declaredEntries: Array<[string, Record<string, unknown>]> = [];
+
+    for (const serverName of serverNames) {
+      const fields = Object.hasOwn(tables, serverName)
+        ? tables[serverName]
+        : (readTomlServerFields(before, dialect.serversKey, serverName) ??
+          readTomlServerFields(after, dialect.serversKey, serverName));
+
+      if (!fields) {
+        return null;
+      }
+
+      declaredEntries.push([serverName, fields]);
+    }
+
+    const declared = Object.fromEntries(declaredEntries);
 
     return isDeepStrictEqual(declared, options.overlay)
       ? JSON.stringify(options.overlay)
@@ -1425,6 +1427,25 @@ export function extractMcpOverlay(options: {
     Object.fromEntries(
       serverNames.map((serverName) => [serverName, servers[serverName]]),
     ),
+  );
+}
+
+function readTomlServerFields(
+  content: string,
+  tablePrefix: string,
+  serverName: string,
+): Record<string, unknown> | null {
+  const lines = content.split("\n");
+  const range = findTomlServerTableRange(lines, tablePrefix, serverName);
+
+  if (!range) {
+    return null;
+  }
+
+  return parseTomlTableValues(
+    lines.slice(range.start, range.end).join("\n"),
+    tablePrefix,
+    serverName,
   );
 }
 
