@@ -782,6 +782,31 @@ describe("server name collisions", () => {
     expect(restored.content).toBe(existingContent);
   });
 
+  it("replaces and restores a server table with a contiguous array subtable", () => {
+    // Given docs followed by an array-of-tables subtable of the same server
+    const existingContent =
+      '[mcp_servers.docs]\ncommand = "user"\n\n[[mcp_servers.docs.items]]\nname = "x"\n';
+
+    // When the bundle takes over docs and is later removed
+    const merged = mergeMcpConfigDocument({
+      toolName: "codex",
+      servers: docs,
+      pluginPaths: PLUGIN_PATHS,
+      existingContent,
+      conflictResolutions: { docs: "use-bundle" },
+    });
+    expect(merged.content).not.toContain("[[mcp_servers.docs.items]]");
+    const restored = subtractMcpConfigServers({
+      toolName: "codex",
+      existingContent: merged.content,
+      serverNames: merged.serverNames,
+      displacedServers: merged.displacedServers,
+    });
+
+    // Then the original table and array subtable return exactly
+    expect(restored.content).toBe(existingContent);
+  });
+
   it("refuses to replace a TOML server with separated subtables", () => {
     // Given docs declared in a parent table and a subtable after another table
     const existingContent =

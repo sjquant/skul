@@ -459,7 +459,7 @@ export function renderMcpServers(options: {
 }
 
 /** Lists servers this bundle would collide with unless it already owns them. */
-export function findMcpServerCollisions(options: {
+function findMcpServerCollisions(options: {
   toolName: ToolName;
   renderedServers: RenderedMcpServers;
   existingContent?: string;
@@ -1028,7 +1028,6 @@ function matchTomlTableHeader(line: string): string[] | null {
 
 interface TomlServerDeclarations {
   names: Set<string>;
-  unsupportedNames: Set<string>;
   opaque: boolean;
 }
 
@@ -1037,7 +1036,6 @@ function collectTomlServerDeclarations(
   tablePrefix: string,
 ): TomlServerDeclarations {
   const names = new Set<string>();
-  const unsupportedNames = new Set<string>();
   const state: TomlScanState = { depth: 0, multilineDelimiter: null };
   let currentTable: string[] | null = null;
   let inRoot = true;
@@ -1060,7 +1058,6 @@ function collectTomlServerDeclarations(
           if (segments) {
             if (segments.length >= 2 && segments[0] === tablePrefix) {
               names.add(segments[1]);
-              unsupportedNames.add(segments[1]);
             } else if (segments.length === 1 && segments[0] === tablePrefix) {
               opaque = true;
             }
@@ -1089,7 +1086,6 @@ function collectTomlServerDeclarations(
             opaque = true;
           } else {
             names.add(keySegments[1]);
-            unsupportedNames.add(keySegments[1]);
           }
         } else if (
           !inRoot &&
@@ -1097,7 +1093,6 @@ function collectTomlServerDeclarations(
           currentTable[0] === tablePrefix
         ) {
           names.add(keySegments[0]);
-          unsupportedNames.add(keySegments[0]);
         }
       }
     }
@@ -1105,7 +1100,7 @@ function collectTomlServerDeclarations(
     scanTomlLineState(line, state);
   }
 
-  return { names, unsupportedNames, opaque };
+  return { names, opaque };
 }
 
 function parseTomlKeySegments(
@@ -1177,10 +1172,26 @@ function findTomlServerTableRange(
       const trimmedLine = line.trim();
 
       if (trimmedLine.startsWith("[[")) {
-        if (start !== -1) {
-          break;
+        if (start === -1) {
+          continue;
         }
-        continue;
+
+        const commented = stripTomlComment(line).trim();
+        const segments = commented.endsWith("]]")
+          ? parseTomlKeySegments(commented.slice(2, -2), false)
+          : null;
+
+        if (
+          segments &&
+          segments.length >= 3 &&
+          segments[0] === tablePrefix &&
+          segments[1] === serverName
+        ) {
+          lastContentLine = index;
+          continue;
+        }
+
+        break;
       }
 
       const header = matchTomlTableHeader(trimmedLine);
@@ -1242,10 +1253,52 @@ function hasDisconnectedTomlServerSubtable(
     return false;
   }
 
-  return (
-    findTomlServerTableRange(lines, tablePrefix, serverName, firstRange.end) !==
-    null
-  );
+  const state: TomlScanState = { depth: 0, multilineDelimiter: null };
+
+  for (let index = firstRange.end; index < lines.length; index++) {
+    const line = lines[index];
+    const atTopLevel = state.depth === 0 && state.multilineDelimiter === null;
+
+    if (atTopLevel) {
+      const trimmedLine = line.trim();
+
+      if (trimmedLine.startsWith("[[")) {
+        const commented = stripTomlComment(line).trim();
+        const segments = commented.endsWith("]]")
+          ? parseTomlKeySegments(commented.slice(2, -2), false)
+          : null;
+
+        if (
+          segments &&
+          segments.length >= 3 &&
+          segments[0] === tablePrefix &&
+          segments[1] === serverName
+        ) {
+          return true;
+        }
+        continue;
+      }
+
+      const header = matchTomlTableHeader(trimmedLine);
+
+      if (
+        header !== null &&
+        header.length >= 2 &&
+        header[0] === tablePrefix &&
+        header[1] === serverName
+      ) {
+        return true;
+      }
+
+      if (header !== null) {
+        continue;
+      }
+    }
+
+    scanTomlLineState(line, state);
+  }
+
+  return false;
 }
 
 function scanTomlLineState(line: string, state: TomlScanState): void {
