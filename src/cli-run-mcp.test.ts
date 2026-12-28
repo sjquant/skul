@@ -1721,6 +1721,44 @@ describe("skul add with an Agent Plugins mcp.json", () => {
     expect(runGit(cwd, ["status", "--porcelain"]).trim()).toBe("");
   });
 
+  it("keeps committed MCP servers when a tracked refresh chooses keep-existing", async () => {
+    // Given a materialized bundle whose MCP config was later committed
+    const homeDir = createHomeDir();
+    const cwd = createRepository();
+    writeMcpBundleWithSkill(homeDir);
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code", "-y"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub(),
+    });
+    const configPath = path.join(cwd, ".mcp.json");
+    const committed = fs.readFileSync(configPath, "utf8");
+    runGit(cwd, ["add", "-f", ".mcp.json"]);
+    runGit(cwd, ["commit", "-m", "commit mcp config"]);
+    writeBundleFile(
+      homeDir,
+      SOURCE,
+      BUNDLE,
+      ".claude/skills/guide/SKILL.md",
+      "# guide updated\n",
+    );
+    const resolveMcpServerConflict = vi.fn(async () => ({
+      action: "keep-existing" as const,
+    }));
+
+    // When the bundle refreshes and the user keeps both committed servers
+    await run(["add", SOURCE, BUNDLE, "--agent", "claude-code"], {
+      homeDir,
+      cwd,
+      prompts: createPromptClientStub({ resolveMcpServerConflict }),
+    });
+
+    // Then the committed file stays untouched and the worktree stays clean
+    expect(resolveMcpServerConflict).toHaveBeenCalledTimes(2);
+    expect(fs.readFileSync(configPath, "utf8")).toBe(committed);
+    expect(runGit(cwd, ["status", "--porcelain"]).trim()).toBe("");
+  });
+
   it("reports a resolved tracked Codex collision as active", async () => {
     // Given a committed Codex config declaring the bundle's server
     const homeDir = createHomeDir();

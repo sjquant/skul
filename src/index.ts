@@ -83,6 +83,7 @@ import {
   setGitSkipWorktree,
 } from "./git-index";
 import {
+  assertMcpServerConflictOwner,
   extractMcpOverlay,
   findMcpServerCollisions,
   globalMcpCapableToolNames,
@@ -1998,9 +1999,12 @@ function assertDistinctMcpOverlayServers(
       const declaringBundle = declaringBundles.get(serverName);
 
       if (declaringBundle && declaringBundle !== overlay.bundle) {
-        throw new Error(
-          `MCP server "${serverName}" is declared by both ${declaringBundle} and ${overlay.bundle} in ${label}.\nSkul will not let one bundle replace another's server: rename or remove one of those entries.`,
-        );
+        assertMcpServerConflictOwner({
+          serverName,
+          ownerBundle: declaringBundle,
+          bundleName: overlay.bundle,
+          configPath: label,
+        });
       }
 
       declaringBundles.set(serverName, overlay.bundle);
@@ -7043,9 +7047,12 @@ async function planTrackedMcpShadows(options: {
       const owner = otherOverlayOwners.get(serverName);
 
       if (owner) {
-        throw new Error(
-          `MCP server "${serverName}" is declared by both ${owner} and ${options.bundleName} in ${filePath}.\nSkul will not let one bundle replace another's server: rename or remove one of those entries.`,
-        );
+        assertMcpServerConflictOwner({
+          serverName,
+          ownerBundle: owner,
+          bundleName: options.bundleName,
+          configPath: filePath,
+        });
       }
     }
 
@@ -7499,6 +7506,9 @@ function excludeShadowedTrackedTargets(
       ([filePath]) => !deferredMaterializationTargets.has(filePath),
     ),
   );
+  const mcpServers = state.mcp_servers.filter(
+    (ownership) => !deferredMaterializationTargets.has(ownership.path),
+  );
 
   return {
     files,
@@ -7506,7 +7516,7 @@ function excludeShadowedTrackedTargets(
     ...(state.directories !== undefined
       ? { directories: state.directories }
       : {}),
-    mcp_servers: state.mcp_servers,
+    mcp_servers: mcpServers,
   };
 }
 

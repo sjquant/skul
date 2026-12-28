@@ -23,6 +23,7 @@ import type {
 } from "./cli";
 import { findSymlinkInPath, pathDepth, writeFileAtomic } from "./fs-utils";
 import {
+  assertMcpServerConflictOwner,
   findMcpServerCollisions,
   type McpDisplacedServer,
   type McpDisplacedServers,
@@ -980,9 +981,12 @@ async function planMcpTargetWrites(options: {
     if (otherOwners) {
       for (const serverName of Object.keys(renderedServers)) {
         if (Object.hasOwn(otherOwners, serverName)) {
-          throw new Error(
-            `MCP server "${serverName}" is declared by both ${otherOwners[serverName]} and ${options.bundleName ?? "this bundle"} in ${repoRelPath}.\nSkul will not let one bundle replace another's server: rename or remove one of those entries.`,
-          );
+          assertMcpServerConflictOwner({
+            serverName,
+            ownerBundle: otherOwners[serverName],
+            bundleName: options.bundleName ?? "this bundle",
+            configPath: repoRelPath,
+          });
         }
       }
     }
@@ -1063,7 +1067,6 @@ export async function prepareMcpServerConflictResolver(options: {
   otherMcpServerOwners?: Record<string, Record<string, string>>;
   resolveMcpServerConflict: PromptClient["resolveMcpServerConflict"];
   deferredWriteTargets?: Set<string>;
-  assertSafeWriteTarget?: (repoRelativePath: string) => void;
 }): Promise<PromptClient["resolveMcpServerConflict"]> {
   if (!isMcpItemSelected(options.scope.itemSelectors)) {
     return options.resolveMcpServerConflict;
@@ -1107,9 +1110,6 @@ export async function prepareMcpServerConflictResolver(options: {
     resolveMcpServerConflict: cachedResolver,
     ...(options.deferredWriteTargets
       ? { deferredWriteTargets: options.deferredWriteTargets }
-      : {}),
-    ...(options.assertSafeWriteTarget
-      ? { assertSafeWriteTarget: options.assertSafeWriteTarget }
       : {}),
   });
 

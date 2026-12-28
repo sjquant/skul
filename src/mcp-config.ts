@@ -341,6 +341,18 @@ export function readBundleMcpServers(options: {
 
 export type McpServerConflictAction = "keep-existing" | "use-bundle";
 
+/** Refuses a second bundle claiming a server another bundle already owns. */
+export function assertMcpServerConflictOwner(options: {
+  serverName: string;
+  ownerBundle: string;
+  bundleName: string;
+  configPath: string;
+}): never {
+  throw new Error(
+    `MCP server "${options.serverName}" is declared by both ${options.ownerBundle} and ${options.bundleName} in ${options.configPath}.\nSkul will not let one bundle replace another's server: rename or remove one of those entries.`,
+  );
+}
+
 export interface McpServerConflict {
   serverName: string;
   configPath: string;
@@ -618,6 +630,20 @@ function mergeTomlBlock(options: {
   const blockEntries: Array<[string, string]> = [];
   const displacedEntries: Array<[string, McpDisplacedServer]> = [];
   const serverNames: string[] = [];
+  const resolveConflict = (serverName: string, missingMessage: string) => {
+    const resolution = options.conflictResolutions?.[serverName];
+
+    if (!resolution) {
+      throw new Error(missingMessage);
+    }
+
+    return resolution;
+  };
+  const resolveOutsideConflict = (serverName: string) =>
+    resolveConflict(
+      serverName,
+      `MCP server "${serverName}" is already declared in ${options.label} outside Skul's managed block.\nSkul will not create a duplicate [${options.tablePrefix}.${serverName}] table: rename or remove that entry, or the one in the bundle.`,
+    );
 
   for (const [serverName, fields] of Object.entries(options.rendered)) {
     if (!/^[A-Za-z0-9_.-]+$/.test(serverName)) {
@@ -656,13 +682,7 @@ function mergeTomlBlock(options: {
 
     if (replacedOutside) {
       if (!owned) {
-        const resolution = options.conflictResolutions?.[serverName];
-
-        if (!resolution) {
-          throw new Error(
-            `MCP server "${serverName}" is already declared in ${options.label} outside Skul's managed block.\nSkul will not create a duplicate [${options.tablePrefix}.${serverName}] table: rename or remove that entry, or the one in the bundle.`,
-          );
-        }
+        const resolution = resolveOutsideConflict(serverName);
 
         if (resolution === "keep-existing") {
           continue;
@@ -687,13 +707,7 @@ function mergeTomlBlock(options: {
 
     if (declarations.names.has(serverName)) {
       if (!owned) {
-        const resolution = options.conflictResolutions?.[serverName];
-
-        if (!resolution) {
-          throw new Error(
-            `MCP server "${serverName}" is already declared in ${options.label} outside Skul's managed block.\nSkul will not create a duplicate [${options.tablePrefix}.${serverName}] table: rename or remove that entry, or the one in the bundle.`,
-          );
-        }
+        const resolution = resolveOutsideConflict(serverName);
 
         if (resolution === "keep-existing") {
           continue;
@@ -706,13 +720,10 @@ function mergeTomlBlock(options: {
     }
 
     if (isMcpServerCollision(owned, Object.hasOwn(blockTables, serverName))) {
-      const resolution = options.conflictResolutions?.[serverName];
-
-      if (!resolution) {
-        throw new Error(
-          `MCP server "${serverName}" is already declared in ${options.label}.\nSkul will not replace a server it does not own: rename or remove that entry, or the one in the bundle.`,
-        );
-      }
+      const resolution = resolveConflict(
+        serverName,
+        `MCP server "${serverName}" is already declared in ${options.label}.\nSkul will not replace a server it does not own: rename or remove that entry, or the one in the bundle.`,
+      );
 
       if (resolution === "keep-existing") {
         continue;
