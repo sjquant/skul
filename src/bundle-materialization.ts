@@ -575,7 +575,9 @@ function assertRepoRelativeWritePath(repoRelPath: string): void {
     path.win32.isAbsolute(repoRelPath) ||
     segments.some((segment) => !isSafePathSegment(segment))
   ) {
-    throw new Error(`Refusing to write outside the repository: ${repoRelPath}`);
+    throw new Error(
+      `Refusing to write outside the repository or use an unsafe path: ${repoRelPath}`,
+    );
   }
 }
 
@@ -972,6 +974,7 @@ async function planNativeTarget(options: {
 
   const destinationDir = repoAbsPath(options.repoRoot, targetRoot);
   const reservedDestinations = new Set<string>();
+  const plannedTargetPaths = new Map<string, string>();
 
   for (const item of listNativeTargetItems(options)) {
     const sourcePath = item.resolvedRef?.path ?? item.localPath;
@@ -987,6 +990,16 @@ async function planNativeTarget(options: {
         toolName: options.toolName,
         targetName: options.targetName,
       });
+      for (const origRelPath of Object.keys(translated)) {
+        assertUniqueTargetWritePath(
+          plannedTargetPaths,
+          remapTranslatedRepoRelPath(
+            options.pathLayout,
+            options.toolName,
+            origRelPath,
+          ),
+        );
+      }
       const translatedTargetRoot = resolveTranslatedTargetRoot({
         translated,
         pathLayout: options.pathLayout,
@@ -1130,6 +1143,19 @@ function createTranslatedItemConflictResolver(options: {
   });
 }
 
+function assertUniqueTargetWritePath(
+  seen: Map<string, string>,
+  repoRelPath: string,
+): void {
+  const foldedPath = repoRelPath.toLowerCase();
+
+  if (seen.has(foldedPath)) {
+    throw new Error(`Conflict detected: ${repoRelPath}`);
+  }
+
+  seen.set(foldedPath, repoRelPath);
+}
+
 function createItemScopedConflictResolver(options: {
   itemRelativePath: string;
   resolveFileConflict:
@@ -1180,6 +1206,7 @@ function previewNativeTargetWriteTargets(options: {
   }
 
   const destinationDir = repoAbsPath(options.repoRoot, targetRoot);
+  const seenTranslatedTargets = new Map<string, string>();
 
   const toRepoRelative = (absolutePath: string): string => {
     const repoRelPath = repoRelPathOf(options.repoRoot, absolutePath);
@@ -1202,13 +1229,15 @@ function previewNativeTargetWriteTargets(options: {
         repoRoot: options.repoRoot,
       });
 
-      return Object.keys(translated).map((origRelPath) =>
-        remapTranslatedRepoRelPath(
+      return Object.keys(translated).map((origRelPath) => {
+        const repoRelPath = remapTranslatedRepoRelPath(
           options.pathLayout,
           options.toolName,
           origRelPath,
-        ),
-      );
+        );
+        assertUniqueTargetWritePath(seenTranslatedTargets, repoRelPath);
+        return repoRelPath;
+      });
     }
 
     const sourcePath = item.resolvedRef?.path ?? item.localPath;
@@ -1219,9 +1248,6 @@ function previewNativeTargetWriteTargets(options: {
     }
 
     assertRepoRelativeWritePath(nativeRelativePath);
-    const itemRelativePath = toRepoRelative(
-      path.join(destinationDir, nativeRelativePath),
-    );
 
     if (item.kind === "directory") {
       return listRelativeFiles(sourcePath).map((relativePath) =>
@@ -1231,7 +1257,7 @@ function previewNativeTargetWriteTargets(options: {
       );
     }
 
-    return [itemRelativePath];
+    return [toRepoRelative(path.join(destinationDir, nativeRelativePath))];
   });
 }
 
@@ -1718,9 +1744,20 @@ async function planCanonicalTarget(options: {
   resolvedBundleItemRefs?: ReadonlyMap<string, ResolvedBundleItemRef>;
 }): Promise<void> {
   const reservedDestinations = new Set<string>();
+  const plannedTargetPaths = new Map<string, string>();
 
   for (const item of listCanonicalTargetItems(options)) {
     const translated = translateCanonicalTargetItem({ ...options, item });
+    for (const origRelPath of Object.keys(translated)) {
+      assertUniqueTargetWritePath(
+        plannedTargetPaths,
+        remapTranslatedRepoRelPath(
+          options.pathLayout,
+          options.toolName,
+          origRelPath,
+        ),
+      );
+    }
     const targetRoot = resolveTranslatedTargetRoot({
       translated,
       pathLayout: options.pathLayout,
@@ -2036,6 +2073,7 @@ function previewCanonicalTargetWriteTargets(options: {
   resolvedBundleItemRefs?: ReadonlyMap<string, ResolvedBundleItemRef>;
 }): string[] {
   const writeTargets: string[] = [];
+  const seenTargets = new Map<string, string>();
 
   for (const item of listCanonicalTargetItems(options)) {
     const translated = translateCanonicalTargetItem({ ...options, item });
@@ -2046,15 +2084,15 @@ function previewCanonicalTargetWriteTargets(options: {
       targetName: options.targetName,
       repoRoot: options.repoRoot,
     });
-    writeTargets.push(
-      ...Object.keys(translated).map((repoRelPath) =>
-        remapTranslatedRepoRelPath(
-          options.pathLayout,
-          options.toolName,
-          repoRelPath,
-        ),
-      ),
-    );
+    for (const origRelPath of Object.keys(translated)) {
+      const repoRelPath = remapTranslatedRepoRelPath(
+        options.pathLayout,
+        options.toolName,
+        origRelPath,
+      );
+      assertUniqueTargetWritePath(seenTargets, repoRelPath);
+      writeTargets.push(repoRelPath);
+    }
   }
 
   return writeTargets;

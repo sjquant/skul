@@ -843,17 +843,20 @@ describe("materializeBundle", () => {
     ).rejects.toThrow(/Refusing to write outside the repository/);
   });
 
-  it("rejects skill outputs whose sanitized paths differ only by letter case", async () => {
-    // Given two skills whose names sanitize to paths differing only by case
+  it.each([
+    ["case-only", "a:b", "a-B", /Conflict detected: \.agents\/skills\/a-B/],
+    ["exact-path", "a:b", "a-b", /Conflict detected: \.agents\/skills\/a-b/],
+  ])("rejects skill outputs with %s collisions", async (_label, firstName, secondName, errorPattern) => {
+    // Given two skills whose names sanitize to colliding paths
     const repoRoot = createTempDir("skul-repo-");
     const bundleDir = createTempDir("skul-bundle-");
     writeFile(
       path.join(bundleDir, "skills", "one", "SKILL.md"),
-      "---\nname: a:b\ndescription: First\n---\n",
+      `---\nname: '${firstName}'\ndescription: First\n---\n`,
     );
     writeFile(
       path.join(bundleDir, "skills", "two", "SKILL.md"),
-      "---\nname: a-B\ndescription: Second\n---\n",
+      `---\nname: '${secondName}'\ndescription: Second\n---\n`,
     );
     const manifest: BundleManifest = {
       tools: { codex: { skills: { path: "skills" } } },
@@ -866,10 +869,10 @@ describe("materializeBundle", () => {
         bundleDir,
         manifest,
       }),
-    ).toThrow(/Case-insensitive path conflict detected/);
+    ).toThrow(errorPattern);
     await expect(
       materializeBundle({ repoRoot, bundleDir, manifest }),
-    ).rejects.toThrow(/Case-insensitive path conflict detected/);
+    ).rejects.toThrow(errorPattern);
     expect(fs.existsSync(path.join(repoRoot, ".agents"))).toBe(false);
   });
 
