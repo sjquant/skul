@@ -45,6 +45,7 @@ const config: Config = {
     [
       "classic",
       {
+        gtag: { trackingID: "G-2BVQ8317P7" },
         docs: {
           sidebarPath: "./sidebars.ts",
           editUrl: "https://github.com/sjquant/skul/tree/main/website/",
